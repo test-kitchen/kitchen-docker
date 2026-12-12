@@ -49,7 +49,17 @@ module Kitchen
           Shellwords.escape(value.to_s)
         end
 
-        # rubocop:disable Metrics/AbcSize
+        # @return [Array<String>] shared Docker daemon connection arguments
+        def docker_connection_args
+          args = []
+          args.push("-H", config[:socket]) if config[:socket]
+          args << "--tls" if config[:tls]
+          args << "--tlsverify" if config[:tls_verify]
+          %i{tls_cacert tls_cert tls_key}.each do |key|
+            args << "--#{key.to_s.delete("_")}=#{config[key]}" if config[key]
+          end
+          args
+        end
 
         # Runs a docker CLI command with the configured connection flags.
         #
@@ -57,18 +67,11 @@ module Kitchen
         # @param options [Hash] shell-out options
         # @return [String] the command's combined stdout and stderr
         def docker_command(cmd, options = {})
-          docker = config[:binary].dup
-          docker << " -H #{shell_escape(config[:socket])}" if config[:socket]
-          docker << " --tls" if config[:tls]
-          docker << " --tlsverify" if config[:tls_verify]
-          docker << " --tlscacert=#{shell_escape(config[:tls_cacert])}" if config[:tls_cacert]
-          docker << " --tlscert=#{shell_escape(config[:tls_cert])}" if config[:tls_cert]
-          docker << " --tlskey=#{shell_escape(config[:tls_key])}" if config[:tls_key]
+          docker = [config[:binary], *docker_connection_args.map { |arg| shell_escape(arg) }].join(" ")
           options = docker_sudo_opts(options)
           logger.debug("docker_command: #{docker} #{cmd} shell_opts: #{docker_shell_opts(options)}")
           run_command("#{docker} #{cmd}", docker_shell_opts(options))
         end
-        # rubocop:enable Metrics/AbcSize
 
         # Adds the sudo options {#run_command} reads, when +use_sudo+ is set.
         #

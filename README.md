@@ -209,6 +209,9 @@ platforms:
 | `use_cache` | `true` | Use Docker's build cache. `false` adds `--no-cache`. |
 | `remove_images` | `false` | Remove the built image on `kitchen destroy`. |
 | `package_name` | the instance name, tagged `latest` | Image `kitchen package` commits the container to. |
+| `publish_ready` | `false` | Enable publication for a [fresh, reusable Linux container](#publishing-a-verified-linux-image). |
+| `publish_repository` | *(none)* | Registry host, optional port and lowercase repository path, without a scheme, credentials, tag or digest. |
+| `publish_version` | *(none)* | Exact version string, for example `"1.2.3"` or `"v1.2.3-rc.1"`. |
 | `docker_platform` | *(none)* | Target architecture, passed as `--platform` to both build and run — e.g. `linux/arm64`. |
 
 ### Provisioning the image
@@ -405,6 +408,100 @@ default-ubuntu-2404  Docker  Shell        Dummy     Docker     Created      <Non
 not have), or `not created`.
 
 ## Examples
+
+### Publishing a verified Linux image
+
+Use a Test Kitchen version with `kitchen publish` and `kitchen build`, Docker
+with Buildx, and an OCI registry where you have read and write access. Use
+Docker's usual login or credential helper outside Kitchen. The driver uses
+your Docker CLI and environment. Keep credentials out of `kitchen.yml`.
+
+Set `publish_ready: true` **before creating the instance**. This confirms you
+have reviewed the Dockerfile, every layer, the container configuration and
+the files left by convergence and verification for redistribution. The
+generated SSH image is ineligible. Use a custom Dockerfile without SSH keys
+and a foreground command suitable for the published image. The smoke test
+requires `/bin/true`.
+
+For example, save this as `Dockerfile.release`.
+
+```dockerfile
+FROM alpine:3.22
+```
+
+Replace the example destination with your own registry and an unused version.
+This example writes a marker into the container's writable layer and checks
+it before publication.
+
+```yaml
+driver:
+  name: docker
+  dockerfile: Dockerfile.release
+  build_context: false
+  instance_name: kitchen-release-example
+  run_command: sleep 3600
+  publish_ready: true
+  publish_repository: registry.example.org/team/app
+  publish_version: "1.2.3"
+transport:
+  name: docker
+  username: root
+provisioner:
+  name: dummy
+lifecycle:
+  post_converge:
+    - local: docker exec kitchen-release-example touch /release-marker
+verifier:
+  name: shell
+  command: docker exec kitchen-release-example test -f /release-marker
+platforms:
+  - name: alpine
+suites:
+  - name: default
+```
+
+Run `kitchen build default-alpine` for a clean test cycle. Kitchen destroys
+the source after publication succeeds. To keep the verified container, run
+`kitchen verify default-alpine` followed by `kitchen publish default-alpine`.
+Destroy it yourself when finished. Local packaging and snapshot export
+continue to use `package_name` and never push.
+
+The driver commits the running container, tags the resulting image ID and
+pushes that one version. It checks the registry digest against the push
+result, pulls by digest, compares image IDs and runs `/bin/true` in a fresh
+container without networking. It keeps the local tag and reports the full
+`repository@sha256:…` reference. Use that reference to reproduce the result.
+
+```sh
+docker run --rm --network none --entrypoint test "$PUBLISHED_REFERENCE" -f /release-marker
+```
+
+**Before publishing**
+
+* [Docker commit](https://docs.docker.com/reference/cli/docker/container/commit/)
+  includes guest files and image configuration. Never introduce secrets,
+  private keys, sensitive logs or build credentials. Deleting a file cannot
+  sanitise an earlier layer. Keep `.kitchen` out of the build context.
+* Mounted data is excluded from the commit. The driver rejects mounts,
+  including inherited volumes. It also rejects privileged mode, driver
+  environment and proxy settings, `run_options`, `remove_images` and build
+  options other than `-q` or `--quiet`. Checks for common credential and proxy
+  variable names cannot detect every secret.
+* Use a registry with immutable tags and reserve the destination for one
+  writer. The driver checks for local and remote collisions and locks the
+  tag across Kitchen processes sharing a temporary directory. Docker cannot
+  atomically reserve a tag against other clients. Both client and daemon
+  must reach the same registry.
+
+**Recovery**
+
+A failed verification blocks publication. Correct the problem and verify
+again. If a push fails, the driver keeps the source and tries to remove only
+its own local tag. Check the registry before retrying `kitchen publish`.
+A lost response or a failed digest check can leave a published version.
+Kitchen never deletes remote content or replaces an existing version.
+Inspect any existing tag and use a new version if needed. If only source
+cleanup failed after a successful build, retry `kitchen destroy`.
 
 ### Testing a systemd service
 

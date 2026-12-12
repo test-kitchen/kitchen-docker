@@ -26,6 +26,7 @@ require_relative "../docker/container/windows"
 require_relative "../docker/docker_version"
 require_relative "../docker/helpers/cli_helper"
 require_relative "../docker/helpers/container_helper"
+require_relative "../docker/publishing"
 
 module Kitchen
   # Test Kitchen's driver plugins.
@@ -58,6 +59,9 @@ module Kitchen
       default_config :privileged,    false
       default_config :public_key,    File.join(Dir.pwd, ".kitchen", "docker_id_rsa.pub")
       default_config :publish_all,   false
+      default_config :publish_ready, false
+      default_config :publish_repository, nil
+      default_config :publish_version, nil
       default_config :remove_images, false
       default_config :run_options,   nil
       default_config :security_opt,  nil
@@ -127,6 +131,15 @@ module Kitchen
         else
           "kitchen"
         end
+      end
+
+      # Kitchen checks for the hook before starting a clean build. Leave it
+      # absent on ordinary instances so even that initial destroy is skipped.
+      #
+      # @param config [Hash] driver configuration
+      def initialize(config = {})
+        super
+        extend Kitchen::Docker::Publishing if self[:publish_ready] == true
       end
 
       # Checks that the Docker CLI is installed and runnable.
