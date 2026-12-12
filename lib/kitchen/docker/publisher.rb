@@ -51,7 +51,6 @@ module Kitchen
 
           raise ActionFailed, "Local tag #{@tag} already exists" if local_id
 
-          docker("tag", image, @tag)
           push(image)
         end
       end
@@ -114,6 +113,8 @@ module Kitchen
       # @param image [String] committed ID
       # @return [String] verified digest reference
       def push(image)
+        # A lost response can leave the tag installed even on failure.
+        docker("tag", image, @tag)
         # A commit can be slow. Check both names again before pushing.
         raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
         raise ActionFailed, "Local tag #{@tag} changed" unless local_id == image
@@ -153,21 +154,11 @@ module Kitchen
         reference
       end
 
-      # Keep stderr separate. Registry errors can contain credentials, even
-      # in debug mode. Never stream them or propagate a shell-out exception.
       # @param args [Array<String>] Docker arguments
       # @param missing [String, nil] precise diagnostic for an absent tag
       # @return [String, nil] stdout, or nil for an absent tag
       def docker(*args, missing: nil)
-        sudo = @driver[:use_sudo] ? Shellwords.split(@driver[:sudo_command] || "sudo -E") : []
-        command = Mixlib::ShellOut.new(*sudo, @driver[:binary], *@driver.docker_connection_args, *args)
-        command.run_command
-        return command.stdout.strip if command.exitstatus == 0
-        return if missing && command.exitstatus == 1 && command.stdout.strip.empty? && command.stderr.strip == missing
-
-        raise ActionFailed, "Docker #{args.first} failed for #{@tag}"
-      rescue Mixlib::ShellOut::CommandTimeout, SystemCallError
-        raise ActionFailed, "Could not run Docker #{args.first} for #{@tag}", cause: nil
+        @driver.docker_capture(*args, subject: @tag, missing: missing)
       end
     end
   end

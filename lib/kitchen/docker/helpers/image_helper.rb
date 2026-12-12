@@ -115,7 +115,7 @@ module Kitchen
         def build_image(state, dockerfile)
           cmd = "build"
           cmd << " --no-cache" unless config[:use_cache]
-          cmd << " --platform=#{config[:docker_platform]}" if config[:docker_platform]
+          cmd << " --platform=#{shell_escape(config[:docker_platform])}" if config[:docker_platform]
           extra_build_options = config_to_options(config[:build_options])
           cmd << " #{extra_build_options}" unless extra_build_options.empty?
           dockerfile_contents = dockerfile
@@ -146,16 +146,13 @@ module Kitchen
         # being removed. Nothing read it: only whether the command succeeded is
         # used.
         #
-        # It is still printed under `-l debug`, where the rest of the driver's
-        # docker traffic is.
-        #
         # @param state [Hash] instance state naming the image
         # @return [Boolean] whether the image is present locally
         def image_exists?(state)
           return false unless state[:image_id]
 
-          !!docker_command("inspect --type=image #{state[:image_id]}",
-            suppress_output: !logger.debug?)
+          !!docker_command("inspect --type=image --format '{{.Id}}' #{shell_escape(state[:image_id])}",
+            suppress_output: true)
         rescue
           false
         end

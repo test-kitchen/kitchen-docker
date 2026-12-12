@@ -61,15 +61,33 @@ module Kitchen
           args
         end
 
+        # Capture stdout alone. Never stream registry diagnostics, even when
+        # debugging. Only the requested object's precise absence is recoverable.
+        # @param args [Array<String>] Docker command and arguments
+        # @param subject [String] safe identifier for error messages
+        # @param missing [String, nil] diagnostic for a missing object
+        # @return [String, nil] stdout, or nil for confirmed absence
+        def docker_capture(*args, subject:, missing: nil)
+          sudo = config[:use_sudo] ? Shellwords.split(config[:sudo_command] || "sudo -E") : []
+          command = Mixlib::ShellOut.new(*sudo, config[:binary], *docker_connection_args, *args)
+          command.run_command
+          return command.stdout.strip if command.exitstatus == 0
+          return if missing && command.exitstatus == 1 && command.stdout.strip.empty? && command.stderr.strip == missing
+
+          raise ActionFailed, "Docker #{args.first} failed for #{subject}"
+        rescue Mixlib::ShellOut::CommandTimeout, SystemCallError
+          raise ActionFailed, "Could not run Docker #{args.first} for #{subject}", cause: nil
+        end
+
         # Runs a docker CLI command with the configured connection flags.
         #
         # @param cmd [String] the docker subcommand and its arguments
         # @param options [Hash] shell-out options
         # @return [String] the command's combined stdout and stderr
         def docker_command(cmd, options = {})
-          docker = [config[:binary], *docker_connection_args.map { |arg| shell_escape(arg) }].join(" ")
+          docker = [config[:binary], *docker_connection_args].map { |arg| shell_escape(arg) }.join(" ")
           options = docker_sudo_opts(options)
-          logger.debug("docker_command: #{docker} #{cmd} shell_opts: #{docker_shell_opts(options)}")
+          logger.debug("docker_command: #{docker} #{cmd}")
           run_command("#{docker} #{cmd}", docker_shell_opts(options))
         end
 
@@ -182,14 +200,15 @@ module Kitchen
         #
         # @param state [Hash] instance state naming the container
         # @param command [String] the command to run inside it
+        # @param stdin [Boolean] keep stdin open for a streamed script
         # @return [String] the docker subcommand and its arguments
-        def build_exec_command(state, command)
+        def build_exec_command(state, command, stdin: false)
           cmd = "exec"
           cmd << " -d" if config[:detach]
           cmd << build_env_variable_args(config[:env_variables]) if config[:env_variables]
           cmd << " --privileged" if config[:privileged]
           cmd << " -t" if config[:tty]
-          cmd << " -i" if config[:interactive]
+          cmd << " -i" if stdin || config[:interactive]
           cmd << " -u #{shell_escape(config[:username])}" if config[:username]
           cmd << " -w #{shell_escape(config[:working_dir])}" if config[:working_dir]
           cmd << " #{shell_escape(state[:container_id])}"

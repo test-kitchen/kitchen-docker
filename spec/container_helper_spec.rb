@@ -223,6 +223,7 @@ describe Kitchen::Docker::Helpers::ContainerHelper do
     # container, or destroy cannot clean it up.
     def helper_answering(inspect_ok:, running: "false")
       h = helper
+      allow(h).to receive(:docker_capture).and_return(inspect_ok ? full_id : nil)
       allow(h).to receive(:docker_command) do |cmd, _opts = {}|
         raise Kitchen::ShellOut::ShellCommandFailed, "No such container" unless inspect_ok
 
@@ -232,6 +233,7 @@ describe Kitchen::Docker::Helpers::ContainerHelper do
     end
 
     let(:state) { { container_id: "abc123abc123" } }
+    let(:full_id) { state[:container_id].ljust(64, "0") }
 
     it "reports a running container as existing and running" do
       h = helper_answering(inspect_ok: true, running: "true")
@@ -253,20 +255,43 @@ describe Kitchen::Docker::Helpers::ContainerHelper do
 
     it "reports no container when state names none" do
       h = helper
+      expect(h).not_to receive(:docker_capture)
       expect(h).not_to receive(:docker_command)
       expect(h.container_exists?({})).to be false
       expect(h.container_running?({})).to be false
     end
 
-    it "asks docker about a container, not about its processes" do
-      # `docker top` was the original implementation and is the bug: it fails
-      # on a stopped container, which read as the container not existing.
+    it "captures only the container ID without live output even in debug mode" do
       h = helper
-      seen = []
-      allow(h).to receive(:docker_command) { |cmd, _opts = {}| seen << cmd; "[{...}]" }
-      h.container_exists?(state)
-      expect(seen.join).to include("inspect --type=container")
-      expect(seen.join).not_to include("top ")
+      allow(h).to receive(:logger).and_return(double(debug?: true))
+      process = instance_double(Mixlib::ShellOut, run_command: nil, exitstatus: 0, stdout: full_id)
+      expect(Mixlib::ShellOut).to receive(:new).with("docker", "-H", "unix:///var/run/docker.sock",
+        "container", "inspect", "--format", "{{.Id}}", state[:container_id]).and_return(process)
+      expect(h.container_exists?(state)).to be true
+    end
+
+    it "only treats explicit absence of the requested ID as successful cleanup" do
+      absent = "Error response from daemon: No such container: #{state[:container_id]}"
+      process = instance_double(Mixlib::ShellOut, run_command: nil, exitstatus: 1, stdout: "\n", stderr: absent)
+      allow(Mixlib::ShellOut).to receive(:new).and_return(process)
+      expect(helper.container_exists?(state)).to be false
+      allow(process).to receive(:stderr).and_return("#{absent}123")
+      expect { helper.container_exists?(state) }.to raise_error(Kitchen::ActionFailed)
+    end
+
+    it "fails destroy on daemon errors so Kitchen retains its cleanup checkpoint" do
+      process = instance_double(Mixlib::ShellOut, run_command: nil, exitstatus: 1, stdout: "", stderr: "secret")
+      allow(Mixlib::ShellOut).to receive(:new).and_return(process)
+      container = Kitchen::Docker::Container.new(binary: "docker")
+      expect(container).not_to receive(:remove_container)
+      expect { container.destroy(state.merge(publication_cleanup_pending: true)) }
+        .to raise_error(Kitchen::ActionFailed, "Docker container failed for abc123abc123")
+    end
+
+    it "rejects a mismatched ID" do
+      h = helper
+      allow(h).to receive(:docker_capture).and_return("a" * 64)
+      expect { h.container_exists?(state) }.to raise_error(Kitchen::ActionFailed, /identity/)
     end
   end
 

@@ -116,7 +116,7 @@ module Kitchen
         def execute(command)
           return if command.nil?
 
-          debug("[Docker] Executing command: #{command}")
+          debug("[Docker] Executing command: #{command}") unless @options[:docker_publish_container_id]
           info("[Docker] Executing command on container")
 
           container.execute(command)

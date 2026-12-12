@@ -17,26 +17,47 @@ module Kitchen
   module Docker
     # Opt-in lifecycle hooks for containers prepared for redistribution.
     module Publishing
+      # Core checks for this hook before the initial destroy of a clean build.
+      # Invalid settings must still allow an explicit destroy for recovery.
+      module Hook
+        # @param state [Hash] the verified state supplied by Kitchen
+        # @return [String] the immutable repository reference
+        def publish(state)
+          check_preparation!
+          check_verification!(state)
+          reference = @publisher.publish(state)
+          info("[Docker] Published #{reference}")
+          reference
+        end
+      end
+
+      # @param instance [Kitchen::Instance] instance with platform and transport
+      # @return [self] the configured driver
+      def finalize_config!(instance)
+        super
+        begin
+          check_preparation!
+          @publisher = Publisher.new(self)
+          extend Hook
+        rescue ActionFailed => e
+          @publication_error = e.message
+          warn("[Docker] Publication disabled. #{@publication_error}")
+        end
+        self
+      end
+
       # Only mark a fresh build. A new kitchen.yml must never turn an existing
       # SSH test image into a publication candidate.
       #
       # @param state [Hash] mutable instance state
       # @return [void]
       def create(state)
+        raise ActionFailed, @publication_error if @publication_error
+
         check_preparation!
         fresh = !state[:image_id] && !state[:container_id]
         super
-        state[:docker_publish_source] = state[:container_id] if fresh
-      end
-
-      # @param state [Hash] the verified state supplied by Kitchen
-      # @return [String] the immutable repository reference
-      def publish(state)
-        check_preparation!
-        check_verification!(state)
-        reference = Publisher.new(self).publish(state)
-        info("[Docker] Published #{reference}")
-        reference
+        state[:docker_publish_container_id] = state[:container_id] if fresh
       end
 
       private
@@ -46,6 +67,16 @@ module Kitchen
         prepared = %i{dockerfile run_command}.all? { |key| config[key].is_a?(String) && !config[key].strip.empty? }
         if windows_os? || instance.transport.name != "Docker" || !prepared || config[:run_command].match?(/\bsshd\b/i)
           raise ActionFailed, "Publishing requires a custom Linux Dockerfile, Docker transport and a non-SSH run_command"
+        end
+
+        unless File.file?(config[:dockerfile]) && File.readable?(config[:dockerfile]) && config[:build_context] == false
+          raise ActionFailed, "Use a readable custom Dockerfile and build_context: false for publication"
+        end
+        if instance.transport[:detach] || instance.transport[:tty]
+          raise ActionFailed, "Publishing requires an attached Docker transport without a TTY"
+        end
+        if config[:docker_platform] && !%r{\Alinux/[a-z0-9_]+(?:/[a-z0-9_.-]+)?\z}.match?(config[:docker_platform].to_s)
+          raise ActionFailed, "Set docker_platform to a single Linux platform"
         end
 
         unsafe = %i{env_variables http_proxy https_proxy no_proxy run_options privileged
@@ -64,7 +95,7 @@ module Kitchen
         end
 
         id = state[:container_id]
-        unless id.is_a?(String) && id == state[:docker_publish_source] && /\A[a-f0-9]{64}\z/.match?(id)
+        unless id.is_a?(String) && id == state[:docker_publish_container_id] && /\A[a-f0-9]{64}\z/.match?(id)
           raise ActionFailed, "Create and verify a new container with publish_ready enabled"
         end
       end

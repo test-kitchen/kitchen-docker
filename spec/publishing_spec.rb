@@ -22,18 +22,20 @@ describe Kitchen::Driver::Docker, "publication" do
   let(:image) { "sha256:#{"a" * 64}" }
   let(:base) { "sha256:#{"b" * 64}" }
   let(:state) do
-    { container_id: container_id, docker_publish_source: container_id, image_id: base, last_action: "verify" }
+    { container_id: container_id, docker_publish_container_id: container_id, image_id: base, last_action: "verify" }
   end
   let(:config) do
     { publish_ready: true, publish_repository: repository, publish_version: "1.2.3",
-      dockerfile: "Dockerfile", run_command: "sleep infinity", socket: nil, wait_for_transport: false }
+      dockerfile: __FILE__, build_context: false, run_command: "sleep infinity", socket: nil, wait_for_transport: false }
   end
+  let(:transport) { Kitchen::Transport::Docker.new }
   let(:driver) do
     described_class.new(config).tap do |d|
-      instance = instance_double(Kitchen::Instance, transport: Kitchen::Transport::Docker.new)
-      allow(d).to receive(:instance).and_return(instance)
+      instance = instance_double(Kitchen::Instance, transport: transport)
       allow(d).to receive(:windows_os?).and_return(false)
       allow(d).to receive(:info)
+      allow(d).to receive(:warn)
+      d.finalize_config!(instance)
     end
   end
 
@@ -42,16 +44,34 @@ describe Kitchen::Driver::Docker, "publication" do
     expect(described_class.new(publish_ready: "false")).not_to respond_to(:publish)
   end
 
+  it "withholds the hook before the first destroy if the non-SSH command is missing" do
+    config.delete(:run_command)
+    expect(driver).not_to respond_to(:publish)
+    expect(driver).to respond_to(:destroy)
+    expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /non-SSH/)
+  end
+
+  it "refuses the default local context even with a custom Dockerfile" do
+    config.delete(:build_context)
+    expect(driver).not_to respond_to(:publish)
+    expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /build_context/)
+  end
+
+  it "requires an attached transport for streamed commands" do
+    allow(self).to receive(:transport).and_return(Kitchen::Transport::Docker.new(detach: true))
+    expect(driver).not_to respond_to(:publish)
+  end
+
   it "marks only a fresh build, never a reused image or container" do
     container = instance_double(Kitchen::Docker::Container::Linux)
     allow(driver).to receive(:container).and_return(container)
     allow(container).to receive(:create) { |data| data[:container_id] = container_id }
     fresh = {}
     driver.create(fresh)
-    expect(fresh[:docker_publish_source]).to eq container_id
+    expect(fresh[:docker_publish_container_id]).to eq container_id
     [{ image_id: base }, { container_id: container_id }].each do |data|
       driver.create(data)
-      expect(data).not_to have_key(:docker_publish_source)
+      expect(data).not_to have_key(:docker_publish_container_id)
     end
   end
 
@@ -130,8 +150,8 @@ describe Kitchen::Driver::Docker, "publication" do
 
     [
       { last_action: "converge" }, { last_error: "failed" }, { verification_in_progress: true },
-      { verification_invalidated: true }, { publication_cleanup_pending: true }, { docker_publish_source: nil },
-      { container_id: "f" * 64 }, { container_id: "x; pwd", docker_publish_source: "x; pwd" }
+      { verification_invalidated: true }, { publication_cleanup_pending: true }, { docker_publish_container_id: nil },
+      { container_id: "f" * 64 }, { container_id: "x; pwd", docker_publish_container_id: "x; pwd" }
     ].each do |change|
       it "refuses invalid state for #{change.keys.join(", ")} before calling Docker" do
         expect { driver.publish(state.merge(change)) }.to raise_error(Kitchen::ActionFailed)
@@ -140,7 +160,8 @@ describe Kitchen::Driver::Docker, "publication" do
     end
 
     [
-      { dockerfile: nil }, { dockerfile: false }, { run_command: "/usr/sbin/sshd -D" }, { privileged: true }, { build_options: "--push" },
+      { dockerfile: nil }, { dockerfile: false }, { dockerfile: "absent" }, { build_context: true },
+      { docker_platform: "linux/arm64 --push" }, { run_command: "/usr/sbin/sshd -D" }, { privileged: true }, { build_options: "--push" },
       { run_options: "-e PASSWORD=secret" }, { env_variables: { KEY: "secret" } }, { remove_images: true },
       { volume: "/host:/data" }, { https_proxy: "secret" }, { publish_repository: "myorg/app" },
       { publish_repository: "registry.example.org:99999/repo" }, { publish_repository: "secret@registry.example.org/app" },
@@ -150,7 +171,8 @@ describe Kitchen::Driver::Docker, "publication" do
     ].each do |change|
       it "rejects #{change.keys.first} set to #{change.values.first.inspect}" do
         config.merge!(change)
-        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed) do |error|
+        expect(driver).not_to respond_to(:publish)
+        expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed) do |error|
           expect(error.message).not_to include("secret")
         end
         expect(calls).to be_empty
@@ -230,6 +252,26 @@ describe Kitchen::Driver::Docker, "publication" do
       failures["commit"] = -> { result("warning #{image}") }
       expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /commit ID/)
       expect(calls.map(&:first)).not_to include("tag")
+    end
+
+    it "recovers a tag installed before Docker lost its acknowledgement" do
+      failures["tag"] = lambda do
+        @local = image
+        raise Mixlib::ShellOut::CommandTimeout, "lost acknowledgement"
+      end
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /run Docker tag/)
+      expect(calls.last).to eq ["image", "rm", "--no-prune", tag]
+      failures.clear
+      expect(driver.publish(state)).to eq reference
+    end
+
+    it "leaves another writer's tag alone after a failed tag operation" do
+      failures["tag"] = lambda do
+        @local = base
+        result(status: 1)
+      end
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /tag failed/)
+      expect(@local).to eq base
     end
 
     it "removes only the owned tag on push failure and allows a retry" do

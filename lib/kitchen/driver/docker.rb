@@ -147,7 +147,7 @@ module Kitchen
       # @return [void]
       # @raise [Kitchen::UserError] if the binary cannot be run
       def verify_dependencies
-        run_command("#{config[:binary]} >> #{dev_null} 2>&1", quiet: true, use_sudo: config[:use_sudo])
+        run_command("#{shell_escape(config[:binary])} >> #{dev_null} 2>&1", quiet: true, use_sudo: config[:use_sudo])
       rescue
         raise UserError, "You must first install the Docker CLI tool https://www.docker.com/get-started"
       end

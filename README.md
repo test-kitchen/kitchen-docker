@@ -420,8 +420,16 @@ Set `publish_ready: true` **before creating the instance**. This confirms you
 have reviewed the Dockerfile, every layer, the container configuration and
 the files left by convergence and verification for redistribution. The
 generated SSH image is ineligible. Use a custom Dockerfile without SSH keys
-and a foreground command suitable for the published image. The smoke test
-requires `/bin/true`.
+and a foreground command suitable for the published image. Set
+`build_context: false` so Docker receives only the rendered Dockerfile.
+Publication creates no SSH key and opens no SSH port. Invalid preparation
+or destination settings disable the publish hook before a clean build can
+destroy an existing source. Explicit cleanup remains available.
+
+The smoke test requires `/bin/true`. If you execute guest commands through
+the Docker transport, include `/bin/bash` and use an attached session without
+a TTY. Kitchen streams those commands over standard input to keep temporary
+scripts out of the image.
 
 For example, save this as `Dockerfile.release`.
 
@@ -478,10 +486,15 @@ docker run --rm --network none --entrypoint test "$PUBLISHED_REFERENCE" -f /rele
 
 **Before publishing**
 
+* Leave the source unchanged from verification through publication. The
+  driver checks its identity and Kitchen's verification record. It cannot
+  detect every filesystem change. After a login, an interactive command or
+  another modification, verify again before publishing.
 * [Docker commit](https://docs.docker.com/reference/cli/docker/container/commit/)
   includes guest files and image configuration. Never introduce secrets,
   private keys, sensitive logs or build credentials. Deleting a file cannot
-  sanitise an earlier layer. Keep `.kitchen` out of the build context.
+  sanitise an earlier layer. Check files uploaded by provisioners, verifiers
+  and lifecycle hooks, including any scripts or logs they leave behind.
 * Mounted data is excluded from the commit. The driver rejects mounts,
   including inherited volumes. It also rejects privileged mode, driver
   environment and proxy settings, `run_options`, `remove_images` and build
@@ -496,12 +509,15 @@ docker run --rm --network none --entrypoint test "$PUBLISHED_REFERENCE" -f /rele
 **Recovery**
 
 A failed verification blocks publication. Correct the problem and verify
-again. If a push fails, the driver keeps the source and tries to remove only
-its own local tag. Check the registry before retrying `kitchen publish`.
+again. If tagging or pushing fails, the driver keeps the source and tries
+to remove only its own local tag. Check both the local tag and the registry
+before retrying `kitchen publish`.
 A lost response or a failed digest check can leave a published version.
 Kitchen never deletes remote content or replaces an existing version.
 Inspect any existing tag and use a new version if needed. If only source
-cleanup failed after a successful build, retry `kitchen destroy`.
+cleanup failed after a successful build, restore daemon access and retry
+`kitchen destroy`. An inconclusive container inspection leaves the cleanup
+checkpoint in place.
 
 ### Testing a systemd service
 
