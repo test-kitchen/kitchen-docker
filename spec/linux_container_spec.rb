@@ -281,7 +281,10 @@ describe Kitchen::Docker::Container::Linux do
       c = container(container_id: "abc", docker_publish_container_id: "abc")
       expect(c).not_to receive(:upload)
       expect(c).not_to receive(:create_temp_file)
-      expect(c).to receive(:docker_command).with("exec -i -u kitchen abc /bin/bash -s", input: "echo hi").and_return("hi")
+      expect(c).to receive(:docker_command).with(anything, input: "echo hi") do |cmd, _opts|
+        expect(argv(cmd)).to eq %w{exec -i -u kitchen abc /bin/bash -c} + ["exec /bin/bash /dev/fd/3 3<&0 </dev/null"]
+        "hi"
+      end
       expect(c.execute("echo hi")).to eq "hi"
     end
 

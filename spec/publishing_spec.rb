@@ -12,6 +12,9 @@
 # limitations under the License.
 
 require "spec_helper"
+require "kitchen/provisioner/dummy"
+require "kitchen/verifier/shell"
+require "tmpdir"
 
 describe Kitchen::Driver::Docker, "publication" do
   let(:repository) { "registry.example.org:5000/team/app" }
@@ -42,6 +45,31 @@ describe Kitchen::Driver::Docker, "publication" do
   it "does not offer a clean build on ordinary instances or for a truthy string" do
     expect(described_class.new).not_to respond_to(:publish)
     expect(described_class.new(publish_ready: "false")).not_to respond_to(:publish)
+  end
+
+  if Kitchen::Instance.method_defined?(:build) && File.executable?("/bin/bash")
+    it "blocks build and publish when a verifier reads stdin before exiting 47" do
+      Dir.mktmpdir do |root|
+        # Stand in for docker exec -i CONTAINER, running the guest shell locally.
+        binary = File.join(root, "docker")
+        File.write(binary, "#!/bin/sh\nshift 3\nexec \"$@\"\n")
+        File.chmod(0700, binary)
+        state_file = Kitchen::StateFile.new(root, "default-linux")
+        subject_driver = described_class.new(config.merge(binary: binary))
+        instance = Kitchen::Instance.new(
+          suite: Kitchen::Suite.new(name: "default"), platform: Kitchen::Platform.new(name: "linux"),
+          driver: subject_driver, provisioner: Kitchen::Provisioner::Dummy.new,
+          transport: Kitchen::Transport::Docker.new(binary: binary, socket: nil, username: nil),
+          verifier: Kitchen::Verifier::Shell.new(remote_exec: true, command: "cat >/dev/null\nexit 47\n"),
+          state_file: state_file, lifecycle_hooks: Kitchen::LifecycleHooks.new({}, state_file)
+        )
+        allow(subject_driver.send(:container)).to receive(:create) { |data| data[:container_id] = container_id }
+        expect(subject_driver).not_to receive(:publish)
+        expect { instance.build }.to raise_error(Kitchen::ActionFailed, /returned 47/)
+        expect(state_file.read[:container_id]).to eq container_id
+        expect { instance.publish }.to raise_error(Kitchen::ActionFailed, /verify successfully/)
+      end
+    end
   end
 
   it "withholds the hook before the first destroy if the non-SSH command is missing" do

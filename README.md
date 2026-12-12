@@ -428,8 +428,10 @@ destroy an existing source. Explicit cleanup remains available.
 
 The smoke test requires `/bin/true`. If you execute guest commands through
 the Docker transport, include `/bin/bash` and use an attached session without
-a TTY. Kitchen streams those commands over standard input to keep temporary
-scripts out of the image.
+a TTY. Bash reads the streamed script from `/dev/fd/3`. Commands inside the
+script read from `/dev/null` unless they redirect their input. This keeps
+temporary scripts out of the image and prevents a command that reads stdin
+from consuming later verification steps.
 
 For example, save this as `Dockerfile.release`.
 

@@ -72,10 +72,11 @@ module Kitchen
         # @return [String] the command's combined output
         # @raise [RuntimeError] if the command fails
         def execute(command)
-          # Stream scripts for publishable sources. A failed upload, interrupted
-          # command or failed cleanup must never leave a script to be committed.
+          # Keep the script off disk and separate from command stdin. With
+          # bash -s, a command like cat could swallow later verification steps.
           if @config[:docker_publish_container_id]
-            cmd = build_exec_command(@config, "/bin/bash -s", stdin: true)
+            shell = "/bin/bash -c 'exec /bin/bash /dev/fd/3 3<&0 </dev/null'"
+            cmd = build_exec_command(@config, shell, stdin: true)
             return docker_command(cmd, input: command)
           end
 
