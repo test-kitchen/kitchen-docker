@@ -210,6 +210,7 @@ platforms:
 | `remove_images` | `false` | Remove the built image on `kitchen destroy`. |
 | `package_name` | the instance name, tagged `latest` | Image `kitchen package` commits the container to. |
 | `publish_ready` | `false` | Enable publication for a [fresh, reusable Linux container](#publishing-a-verified-linux-image). |
+| `publish_hardened_verify` | `false` | Rerun the configured remote Shell verifier on the committed image under [the hardened profile](#verifying-the-image-under-the-hardened-profile) before pushing. |
 | `publish_repository` | *(none)* | Registry host, optional port and lowercase repository path, without a scheme, credentials, tag or digest. |
 | `publish_scan` | `false` | Require a successful local Trivy vulnerability and secret scan before tagging or pushing a committed image. |
 | `publish_scan_severity` | `"HIGH"` | Minimum severity of vulnerabilities that block publication when scanning is enabled. Any detected secret blocks publication. |
@@ -507,6 +508,39 @@ cannot override the publication policy.
 Findings, a missing scanner, a timeout or an unusable report stop publication
 before tagging or pushing. Kitchen keeps the source container after a
 failed scan. The error shows only finding counts or a scanner failure message.
+
+#### Verifying the image under the hardened profile
+
+Set `publish_hardened_verify: true` under `driver` alongside
+`publish_ready: true`. Use a Linux image with `/bin/bash` and configure the
+built-in Shell verifier to run its command inside the container.
+
+```yaml
+verifier:
+  name: shell
+  remote_exec: true
+  command: test -f /release-marker
+```
+
+After the source passes its normal verification, the driver starts the
+committed image by ID with its configured entrypoint and command. The fresh
+container has no external network, a read-only root filesystem, all
+capabilities dropped and `no-new-privileges`. Its main process must stay up
+while the Shell verifier runs. The verifier can use loopback and read files
+already present in the image. Choose a command that can also run on the
+unrestricted source.
+
+The driver uses the configured Docker transport to stream the same guest
+command into the fresh container. Use matching Docker client settings on
+the driver and transport, with `detach`, `tty` and transport `privileged`
+disabled. Host-side Shell commands and other verifier plugins are
+unsupported for this check. This includes InSpec and verifiers that need
+uploads or install steps.
+
+The driver removes the temporary container before tagging and pushing. If
+the verifier fails, Kitchen retains the source and skips publication. The
+committed image may remain untagged in the local image store. The post-pull
+smoke test still checks the published digest.
 
 **Before publishing**
 

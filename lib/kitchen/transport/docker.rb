@@ -95,7 +95,10 @@ module Kitchen
         # This allows Windows systems to use the TCP socket for the InSpec verifier
         # See the lib/docker.rb file here: https://github.com/swipely/docker-api/blob/master/lib/docker.rb
         # default_socket_url is set to a Unix socket and env_url requires an environment variable to be set
-        ENV["DOCKER_HOST"] = options[:socket] if !options[:socket].nil? && ENV["DOCKER_HOST"].nil?
+        # The hardened Shell verifier uses only docker exec's scoped -H.
+        if !state[:docker_hardened_verification] && !options[:socket].nil? && ENV["DOCKER_HOST"].nil?
+          ENV["DOCKER_HOST"] = options[:socket]
+        end
 
         Kitchen::Transport::Docker::Connection.new(options, &block)
       end

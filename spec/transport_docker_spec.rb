@@ -117,6 +117,14 @@ describe Kitchen::Transport::Docker do
       expect(ENV["DOCKER_HOST"]).to eq "tcp://docker.example.com:2376"
     end
 
+    it "uses the configured socket without exporting it during hardened verification" do
+      ENV.delete("DOCKER_HOST")
+      socket = "tcp://docker.example.com:2376"
+      connection = transport({ socket: socket }).connection(docker_hardened_verification: true)
+      expect(connection.send(:options)[:socket]).to eq socket
+      expect(ENV["DOCKER_HOST"]).to be_nil
+    end
+
     it "leaves a DOCKER_HOST the user already exported alone" do
       ENV["DOCKER_HOST"] = "tcp://mine.example.com:2375"
       transport({ socket: "tcp://docker.example.com:2376" }).connection({})
