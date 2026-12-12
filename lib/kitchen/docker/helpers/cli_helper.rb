@@ -49,7 +49,35 @@ module Kitchen
           Shellwords.escape(value.to_s)
         end
 
-        # rubocop:disable Metrics/AbcSize
+        # @return [Array<String>] shared Docker daemon connection arguments
+        def docker_connection_args
+          args = []
+          args.push("-H", config[:socket]) if config[:socket]
+          args << "--tls" if config[:tls]
+          args << "--tlsverify" if config[:tls_verify]
+          %i{tls_cacert tls_cert tls_key}.each do |key|
+            args << "--#{key.to_s.delete("_")}=#{config[key]}" if config[key]
+          end
+          args
+        end
+
+        # Capture stdout alone. Never stream registry diagnostics, even when
+        # debugging. Only the requested object's precise absence is recoverable.
+        # @param args [Array<String>] Docker command and arguments
+        # @param subject [String] safe identifier for error messages
+        # @param missing [String, nil] diagnostic for a missing object
+        # @return [String, nil] stdout, or nil for confirmed absence
+        def docker_capture(*args, subject:, missing: nil)
+          sudo = config[:use_sudo] ? Shellwords.split(config[:sudo_command] || "sudo -E") : []
+          command = Mixlib::ShellOut.new(*sudo, config[:binary], *docker_connection_args, *args)
+          command.run_command
+          return command.stdout.strip if command.exitstatus == 0
+          return if missing && command.exitstatus == 1 && command.stdout.strip.empty? && command.stderr.strip == missing
+
+          raise ActionFailed, "Docker #{args.first} failed for #{subject}"
+        rescue Mixlib::ShellOut::CommandTimeout, SystemCallError
+          raise ActionFailed, "Could not run Docker #{args.first} for #{subject}", cause: nil
+        end
 
         # Runs a docker CLI command with the configured connection flags.
         #
@@ -57,18 +85,11 @@ module Kitchen
         # @param options [Hash] shell-out options
         # @return [String] the command's combined stdout and stderr
         def docker_command(cmd, options = {})
-          docker = config[:binary].dup
-          docker << " -H #{shell_escape(config[:socket])}" if config[:socket]
-          docker << " --tls" if config[:tls]
-          docker << " --tlsverify" if config[:tls_verify]
-          docker << " --tlscacert=#{shell_escape(config[:tls_cacert])}" if config[:tls_cacert]
-          docker << " --tlscert=#{shell_escape(config[:tls_cert])}" if config[:tls_cert]
-          docker << " --tlskey=#{shell_escape(config[:tls_key])}" if config[:tls_key]
+          docker = [config[:binary], *docker_connection_args].map { |arg| shell_escape(arg) }.join(" ")
           options = docker_sudo_opts(options)
-          logger.debug("docker_command: #{docker} #{cmd} shell_opts: #{docker_shell_opts(options)}")
+          logger.debug("docker_command: #{docker} #{cmd}")
           run_command("#{docker} #{cmd}", docker_shell_opts(options))
         end
-        # rubocop:enable Metrics/AbcSize
 
         # Adds the sudo options {#run_command} reads, when +use_sudo+ is set.
         #
@@ -179,14 +200,15 @@ module Kitchen
         #
         # @param state [Hash] instance state naming the container
         # @param command [String] the command to run inside it
+        # @param stdin [Boolean] keep stdin open for a streamed script
         # @return [String] the docker subcommand and its arguments
-        def build_exec_command(state, command)
+        def build_exec_command(state, command, stdin: false)
           cmd = "exec"
           cmd << " -d" if config[:detach]
           cmd << build_env_variable_args(config[:env_variables]) if config[:env_variables]
           cmd << " --privileged" if config[:privileged]
           cmd << " -t" if config[:tty]
-          cmd << " -i" if config[:interactive]
+          cmd << " -i" if stdin || config[:interactive]
           cmd << " -u #{shell_escape(config[:username])}" if config[:username]
           cmd << " -w #{shell_escape(config[:working_dir])}" if config[:working_dir]
           cmd << " #{shell_escape(state[:container_id])}"

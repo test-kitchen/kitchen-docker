@@ -110,13 +110,18 @@ module Kitchen
         #
         # @param state [Hash] instance state naming the container
         # @return [Boolean] whether the container exists in any state
+        # @raise [Kitchen::ActionFailed] if the daemon cannot confirm identity or absence
         def container_exists?(state)
-          return false unless state[:container_id]
+          id = state[:container_id]
+          return false unless id
+          raise ActionFailed, "Invalid container ID in Kitchen state" unless /\A[a-f0-9]{12}(?:[a-f0-9]{52})?\z/.match?(id)
 
-          !!docker_command("inspect --type=container #{state[:container_id]}",
-            suppress_output: !logger.debug?)
-        rescue
-          false
+          found = docker_capture("container", "inspect", "--format", "{{.Id}}", id,
+            subject: id, missing: "Error response from daemon: No such container: #{id}")
+          return false if found.nil?
+          return true if found.start_with?(id) && /\A[a-f0-9]{64}\z/.match?(found)
+
+          raise ActionFailed, "Docker did not confirm the identity of container #{id}"
         end
 
         # Whether the container named in state is running.

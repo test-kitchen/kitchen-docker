@@ -311,6 +311,17 @@ describe Kitchen::Docker::Helpers::CliHelper do
       expect(echoed).to eq "ps -a\n"
     end
 
+    it "treats the configured executable as one argument for ordinary commands and dependency checks" do
+      binary = "/path to/docker;echo"
+      driver = Kitchen::Driver::Docker.new(binary: binary, socket: nil)
+      allow(driver).to receive(:logger).and_return(double(debug: nil))
+      expect(driver).to receive(:run_command).twice do |command, _options|
+        expect(argv(command).first).to eq binary
+      end
+      driver.verify_dependencies
+      driver.docker_command("ps")
+    end
+
     # Cases from the README's "Permission denied talking to the daemon"
     # advice. `use_sudo` reached only the `verify_dependencies` probe, so
     # every command that actually touches the daemon still ran unprivileged

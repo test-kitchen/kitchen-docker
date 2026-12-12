@@ -39,34 +39,47 @@ module Kitchen
           super
         end
 
-        # Builds the image, runs the container, and publishes its SSH port.
+        # Builds the image and runs the container. Publication uses the Docker
+        # transport, so it needs neither SSH key material nor an open port.
         #
-        # @param state [Hash] mutable instance state; gains +ssh_key+, +image_id+,
-        #   +container_id+, +hostname+, and +port+
+        # @param state [Hash] mutable instance state with image and container
+        #   IDs, hostname and, for SSH connections, a key path and port
         # @return [void]
         def create(state)
           super
 
           debug("Creating Linux container")
-          generate_keys
-
-          state[:ssh_key] = @config[:private_key]
+          ssh = @config[:publish_ready] != true
+          if ssh
+            generate_keys
+            state[:ssh_key] = @config[:private_key]
+          else
+            # SSH's default username would shadow the Docker transport user.
+            state.delete(:username)
+          end
           state[:image_id] = build_image(state, dockerfile) unless state[:image_id]
-          state[:container_id] = run_container(state, 22) unless state[:container_id]
+          state[:container_id] = run_container(state, ssh ? 22 : nil) unless state[:container_id]
           state[:hostname] = hostname(state)
-          state[:port] = container_ssh_port(state)
+          state[:port] = container_ssh_port(state) if ssh
         end
 
-        # Runs a command in the container by uploading it as a shell script.
+        # Runs a shell script in the container.
         #
-        # The command is written to a temp file and executed with bash rather than
-        # passed on the command line, which keeps long converge scripts clear of
-        # argument-length and quoting limits.
+        # Publishable instances receive scripts on standard input. Other
+        # instances use a temporary file. Both avoid command-line length limits.
         #
         # @param command [String] the shell code to run
         # @return [String] the command's combined output
         # @raise [RuntimeError] if the command fails
         def execute(command)
+          # Keep the script off disk and separate from command stdin. With
+          # bash -s, a command like cat could swallow later verification steps.
+          if @config[:docker_publish_container_id]
+            shell = "/bin/bash -c 'exec /bin/bash /dev/fd/3 3<&0 </dev/null'"
+            cmd = build_exec_command(@config, shell, stdin: true)
+            return docker_command(cmd, input: command)
+          end
+
           # Create temp script file and upload files to container
           debug("Executing command on Linux container (Platform: #{@config[:platform]})")
           filename = "docker-#{::SecureRandom.uuid}.sh"

@@ -124,6 +124,10 @@ describe Kitchen::Docker::Helpers::ImageHelper do
       expect(build(docker_platform: "linux/arm64")).to include "--platform=linux/arm64"
     end
 
+    it "keeps extra flags inside the platform argument" do
+      expect(build(docker_platform: "linux/arm64 --push")).to eq ["build", "--platform=linux/arm64 --push", "-"]
+    end
+
     it "appends build_options" do
       expect(build(build_options: { "build-arg" => "VERSION=1.2.3" }))
         .to include "--build-arg=VERSION=1.2.3"
@@ -239,12 +243,12 @@ describe Kitchen::Docker::Helpers::ImageHelper do
       expect(@opts).to eq(suppress_output: true)
     end
 
-    it "still prints it under -l debug" do
+    it "requests only the ID and keeps it quiet under -l debug" do
       h = helper
       allow(h).to receive(:logger).and_return(double(debug?: true, debug: nil))
-      allow(h).to receive(:docker_command) { |_cmd, opts = {}| @opts = opts; "[{}]" }
+      expect(h).to receive(:docker_command).with("inspect --type=image --format '{{.Id}}' sha256:abc",
+        suppress_output: true).and_return("sha256:abc")
       h.image_exists?(state)
-      expect(@opts).to eq(suppress_output: false)
     end
   end
 end

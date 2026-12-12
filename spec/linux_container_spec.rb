@@ -67,6 +67,19 @@ describe Kitchen::Docker::Container::Linux do
       expect(state[:ssh_key]).to eq File.join(@tmpdir, "docker_id_rsa")
     end
 
+    it "neither generates SSH keys nor opens an SSH port for publication" do
+      c = creating(publish_ready: true, dockerfile: __FILE__)
+      allow(c).to receive(:dockerfile_template).and_return("FROM alpine")
+      expect(c).not_to receive(:generate_keys)
+      expect(c).not_to receive(:container_ssh_port)
+      expect(c).to receive(:run_container).with(anything, nil).and_return("abc123abc123")
+      state = {}
+      c.create(state)
+      expect(state).not_to have_key(:ssh_key)
+      expect(state).not_to have_key(:username)
+      expect(state).not_to have_key(:port)
+    end
+
     # 22 is the port inside the container; Docker publishes it on an arbitrary
     # host port, which is the one to connect to.
     it "publishes the SSH port" do
@@ -262,6 +275,17 @@ describe Kitchen::Docker::Container::Linux do
       c = container_in(@tmpdir) { |local, _remote| uploaded = ::File.read(local) }
       c.execute("echo hi")
       expect(uploaded).to eq "echo hi"
+    end
+
+    it "streams commands to publishable guests without ever copying a script" do
+      c = container(container_id: "abc", docker_publish_container_id: "abc")
+      expect(c).not_to receive(:upload)
+      expect(c).not_to receive(:create_temp_file)
+      expect(c).to receive(:docker_command).with(anything, input: "echo hi") do |cmd, _opts|
+        expect(argv(cmd)).to eq %w{exec -i -u kitchen abc /bin/bash -c} + ["exec /bin/bash /dev/fd/3 3<&0 </dev/null"]
+        "hi"
+      end
+      expect(c.execute("echo hi")).to eq "hi"
     end
 
     # The staged script is run by path, and that path is built from temp_dir,
