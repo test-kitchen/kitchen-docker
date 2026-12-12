@@ -14,6 +14,7 @@
 require "digest" unless defined?(Digest)
 require "tmpdir" unless defined?(Dir.mktmpdir)
 require_relative "image_scan"
+require_relative "publication_evidence"
 
 module Kitchen
   module Docker
@@ -42,6 +43,7 @@ module Kitchen
 
         @image_scan = ImageScan.new(driver) if driver[:publish_scan]
         @tag = "#{@repository}:#{@version}"
+        @evidence = PublicationEvidence.from_config(driver, @tag)
       end
 
       # @param state [Hash] verified source
@@ -67,11 +69,9 @@ module Kitchen
         image = docker("commit", state[:container_id])
         raise ActionFailed, "Docker did not return a commit ID" unless /\A#{DIGEST}\z/.match?(image)
 
-        @image_scan&.scan(image, docker_host: @docker_host)
+        scan_summary = @image_scan&.scan(image, docker_host: @docker_host)
         pre_push_check&.call(image)
-        raise ActionFailed, "Local tag #{@tag} already exists" if local_id
-
-        push(image)
+        @evidence ? @evidence.publish(image, scan_summary: scan_summary) { push(image) } : push(image)
       ensure
         @docker_host = nil
       end
@@ -133,17 +133,21 @@ module Kitchen
       # @param image [String] committed ID
       # @return [String] verified digest reference
       def push(image)
-        # A lost response can leave the tag installed even on failure.
-        docker("tag", image, @tag)
-        # A commit can be slow. Check both names again before pushing.
-        raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
-        raise ActionFailed, "Local tag #{@tag} changed" unless local_id == image
+        # Evidence preparation can take time. Protect tags created while it ran.
+        raise ActionFailed, "Local tag #{@tag} already exists" if local_id
 
-        output = docker("push", @tag)
-        verify(output, image)
-      rescue ActionFailed
-        remove_failed_tag(image)
-        raise
+        begin
+          # A lost response can leave the tag installed even on failure.
+          docker("tag", image, @tag)
+          raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
+          raise ActionFailed, "Local tag #{@tag} changed" unless local_id == image
+
+          output = docker("push", @tag)
+          verify(output, image)
+        rescue ActionFailed
+          remove_failed_tag(image)
+          raise
+        end
       end
 
       # @param image [String] committed ID

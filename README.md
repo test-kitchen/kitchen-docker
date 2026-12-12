@@ -215,6 +215,11 @@ platforms:
 | `publish_scan` | `false` | Require a successful local Trivy vulnerability and secret scan before tagging or pushing a committed image. |
 | `publish_scan_severity` | `"HIGH"` | Minimum severity of vulnerabilities that block publication when scanning is enabled. Any detected secret blocks publication. |
 | `publish_version` | *(none)* | Exact version string, for example `"1.2.3"` or `"v1.2.3-rc.1"`. |
+| `publish_sign` | *(none)* | Sign and verify the published digest with Cosign using `keyless` or `key`. |
+| `publish_sbom` | `false` | Generate a CycloneDX SBOM from the committed image and attach it as a signed attestation. Requires `publish_sign`. |
+| `publish_cosign_identity` | *(none)* | Exact certificate identity for keyless verification. |
+| `publish_cosign_issuer` | *(none)* | Exact certificate OIDC issuer for keyless verification. |
+| `publish_cosign_tlog` | `true` | Upload to and verify against the transparency log. Set `false` only with a self-managed key. |
 | `docker_platform` | *(none)* | Target architecture, passed as `--platform` to both build and run — e.g. `linux/arm64`. |
 
 ### Provisioning the image
@@ -542,6 +547,32 @@ the verifier fails, Kitchen retains the source and skips publication. The
 committed image may remain untagged in the local image store. The post-pull
 smoke test still checks the published digest.
 
+**Signing and SBOMs**
+
+With Cosign 3.x on the host, set `publish_sign: keyless` and configure the exact
+`publish_cosign_identity` and `publish_cosign_issuer` expected in the certificate.
+Provide the OIDC identity through Cosign's ambient credential provider, such as
+a GitHub Actions runner with OIDC enabled. The transparency log is enabled by
+default. Opting in to signing this way authorises Cosign to publish signing
+metadata to Sigstore.
+
+For `publish_sign: key`, provide the PEM-encoded Cosign private and public keys
+to the Kitchen host process in `KITCHEN_DOCKER_COSIGN_PRIVATE_KEY` and
+`KITCHEN_DOCKER_COSIGN_PUBLIC_KEY`. Set Cosign's `COSIGN_PASSWORD` in the same
+environment when the private key is encrypted. Keep this material out of
+`kitchen.yml`, the guest and any lifecycle command. A self-managed key can use
+`publish_cosign_tlog: false` to sign without a transparency service and verify
+against the configured public key.
+
+Set `publish_sbom: true` and put Trivy on the host's PATH to add a signed
+CycloneDX SBOM. Kitchen exports the committed image by its local ID before
+pushing and removes the temporary export after SBOM generation. The signed
+attestation and image signature are published and verified against the
+registry digest only after the pull and smoke checks succeed. Use a registry
+that supports Cosign's OCI referrers. Kitchen finishes the build only after
+every requested attestation and the image signature verify. This flow was
+tested with Cosign 3.1.3 and Trivy 0.77.0.
+
 **Before publishing**
 
 * Leave the source unchanged from verification through publication. The
@@ -572,8 +603,35 @@ to remove only its own local tag. Check both the local tag and the registry
 before retrying `kitchen publish`.
 A lost response or a failed digest check can leave a published version.
 Kitchen never deletes remote content or replaces an existing version.
-Inspect any existing tag and use a new version if needed. If only source
-cleanup failed after a successful build, restore daemon access and retry
+Inspect any existing tag and use a new version if needed.
+
+If Cosign fails after the image is verified, Kitchen keeps the source and local
+tag. The error reports the exact digest and a private evidence directory.
+Use `verified-image.json` there to confirm the image ID, digest and predicate
+files. Finish publication with Cosign against the recorded digest, without
+re-running a clean build or pushing the version again. Unset
+`COSIGN_REPOSITORY` so Cosign uses the repository in the digest reference. Use
+`cosign attest --type <type> --predicate <file> <digest-reference>` for each
+recorded predicate, `cosign verify-attestation --type <type> <digest-reference>`
+to check it, and `cosign sign <digest-reference>` followed by
+`cosign verify-attestation --type https://sigstore.dev/cosign/sign/v1 <digest-reference>`
+for the image signature. Apply the original trust
+settings to each command:
+
+* For keyless verification, pass `--certificate-identity` and
+  `--certificate-oidc-issuer` with the configured values.
+* For key signing, pass `--key env://KITCHEN_DOCKER_COSIGN_PRIVATE_KEY` when
+  signing or attesting and `--key env://KITCHEN_DOCKER_COSIGN_PUBLIC_KEY`
+  when verifying. If transparency logging was disabled, use
+  `--use-signing-config=false --tlog-upload=false` on signing commands and
+  `--insecure-ignore-tlog=true` on verification commands.
+
+Compare verified predicate contents against the retained files. The image
+signature is an in-toto v1 statement with an empty predicate and a single
+unnamed subject carrying the recorded digest. After recovery, remove the
+evidence directory and use `kitchen destroy` when ready to remove the source.
+
+If source cleanup failed after a successful build, restore daemon access and retry
 `kitchen destroy`. An inconclusive container inspection leaves the cleanup
 checkpoint in place.
 

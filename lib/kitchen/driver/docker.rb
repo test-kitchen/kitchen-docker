@@ -65,6 +65,11 @@ module Kitchen
       default_config :publish_scan, false
       default_config :publish_scan_severity, "HIGH"
       default_config :publish_version, nil
+      default_config :publish_sbom, false
+      default_config :publish_sign, nil
+      default_config :publish_cosign_identity, nil
+      default_config :publish_cosign_issuer, nil
+      default_config :publish_cosign_tlog, true
       default_config :remove_images, false
       default_config :run_options,   nil
       default_config :security_opt,  nil

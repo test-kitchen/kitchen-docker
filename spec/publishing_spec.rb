@@ -385,7 +385,9 @@ describe Kitchen::Driver::Docker, "publication" do
       { publish_repository: "registry.example.org/a:tag" }, { publish_repository: "registry.example.org/a;pwd" },
       { publish_version: "latest" }, { publish_version: "1.2" }, { publish_version: "1.2.3\npwd" },
       { publish_version: nil }, { publish_version: 1.2 }, { publish_scan: "true" },
-      { publish_scan: true, publish_scan_severity: "HIGH,LOW" }
+      { publish_scan: true, publish_scan_severity: "HIGH,LOW" },
+      { publish_sbom: true }, { publish_sbom: "true" }, { publish_sign: true },
+      { publish_sign: "keyless", publish_cosign_identity: "ci@example.org" }
     ].each do |change|
       it "rejects #{change.keys.first} set to #{change.values.first.inspect}" do
         config.merge!(change)
@@ -424,6 +426,37 @@ describe Kitchen::Driver::Docker, "publication" do
       expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Registry tag/)
       expect(calls.map(&:first)).not_to include("commit")
       expect(@local).to eq base
+    end
+
+    it "preserves the image after evidence failure and refuses to push the version again" do
+      evidence = instance_double(Kitchen::Docker::PublicationEvidence)
+      allow(Kitchen::Docker::PublicationEvidence).to receive(:from_config).and_return(evidence)
+      expect(evidence).to receive(:publish).with(image, scan_summary: nil) do |&push|
+        expect(push.call).to eq reference
+        expect(calls.last.last).to eq reference
+        raise Kitchen::ActionFailed, "Cosign failed for #{reference}"
+      end
+      expect(driver).not_to receive(:info).with(/Published/)
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Cosign failed/)
+      expect(@local).to eq image
+
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Registry tag .* already exists/)
+      expect(calls.count { |args| args.first == "push" }).to eq 1
+      expect(calls).not_to include(["image", "rm", "--no-prune", tag])
+    end
+
+    it "leaves a tag that appeared during evidence preparation untouched" do
+      evidence = instance_double(Kitchen::Docker::PublicationEvidence)
+      allow(Kitchen::Docker::PublicationEvidence).to receive(:from_config).and_return(evidence)
+      expect(evidence).to receive(:publish).with(image, scan_summary: nil) do |&push|
+        @local = image
+        push.call
+      end
+
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Local tag .* already exists/)
+      expect(@local).to eq image
+      expect(calls.map(&:first)).not_to include("tag", "push")
+      expect(calls).not_to include(["image", "rm", "--no-prune", tag])
     end
 
     it "serialises different instances publishing to the same destination" do
@@ -493,6 +526,19 @@ describe Kitchen::Driver::Docker, "publication" do
         expect(calls.map(&:first)).not_to include("tag", "push", "run")
         expect(@local).to be_nil
         expect(@remote).to be_nil
+      end
+
+      it "supplies the cleared scan summary for the same image to the evidence publisher" do
+        evidence = instance_double(Kitchen::Docker::PublicationEvidence)
+        allow(Kitchen::Docker::PublicationEvidence).to receive(:from_config).and_return(evidence)
+        summary = { image_id: image, vulnerability_severity: "HIGH", blocking_vulnerabilities: 0, secrets: 0 }
+        expect(evidence).to receive(:publish).with(image, scan_summary: summary) do |&push|
+          expect(calls.map(&:first)).to include("trivy")
+          expect(calls.map(&:first)).not_to include("tag", "push")
+          push.call
+        end
+
+        expect(driver.publish(state)).to eq reference
       end
 
       it "scans the exact committed ID on the publishing endpoint before tagging" do
