@@ -49,10 +49,11 @@ module Kitchen
           Shellwords.escape(value.to_s)
         end
 
+        # @param host [String, nil] explicit Docker endpoint
         # @return [Array<String>] shared Docker daemon connection arguments
-        def docker_connection_args
+        def docker_connection_args(host: config[:socket])
           args = []
-          args.push("-H", config[:socket]) if config[:socket]
+          args.push("-H", host) if host
           args << "--tls" if config[:tls]
           args << "--tlsverify" if config[:tls_verify]
           %i{tls_cacert tls_cert tls_key}.each do |key|
@@ -66,10 +67,11 @@ module Kitchen
         # @param args [Array<String>] Docker command and arguments
         # @param subject [String] safe identifier for error messages
         # @param missing [String, nil] diagnostic for a missing object
+        # @param host [String, nil] explicit Docker endpoint
         # @return [String, nil] stdout, or nil for confirmed absence
-        def docker_capture(*args, subject:, missing: nil)
+        def docker_capture(*args, subject:, missing: nil, host: config[:socket])
           sudo = config[:use_sudo] ? Shellwords.split(config[:sudo_command] || "sudo -E") : []
-          command = Mixlib::ShellOut.new(*sudo, config[:binary], *docker_connection_args, *args)
+          command = Mixlib::ShellOut.new(*sudo, config[:binary], *docker_connection_args(host: host), *args)
           command.run_command
           return command.stdout.strip if command.exitstatus == 0
           return if missing && command.exitstatus == 1 && command.stdout.strip.empty? && command.stderr.strip == missing
