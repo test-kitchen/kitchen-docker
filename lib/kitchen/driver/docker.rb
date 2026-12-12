@@ -59,6 +59,7 @@ module Kitchen
       default_config :privileged,    false
       default_config :public_key,    File.join(Dir.pwd, ".kitchen", "docker_id_rsa.pub")
       default_config :publish_all,   false
+      default_config :publish_hardened_verify, false
       default_config :publish_ready, false
       default_config :publish_repository, nil
       default_config :publish_scan, false

@@ -45,18 +45,20 @@ module Kitchen
       end
 
       # @param state [Hash] verified source
+      # @yieldparam image [String] final local image ID for pre-push checks
       # @return [String] repository pinned to its registry digest
-      def publish(state)
+      def publish(state, &pre_push_check)
         with_tag_lock do
-          publish_locked(state)
+          publish_locked(state, &pre_push_check)
         end
       end
 
       private
 
       # @param state [Hash] verified source
+      # @yieldparam image [String] final local image ID for pre-push checks
       # @return [String] verified digest reference
-      def publish_locked(state)
+      def publish_locked(state, &pre_push_check)
         @docker_host = @image_scan&.docker_host
         check_source!(state)
         raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
@@ -66,6 +68,7 @@ module Kitchen
         raise ActionFailed, "Docker did not return a commit ID" unless /\A#{DIGEST}\z/.match?(image)
 
         @image_scan&.scan(image, docker_host: @docker_host)
+        pre_push_check&.call(image)
         raise ActionFailed, "Local tag #{@tag} already exists" if local_id
 
         push(image)
@@ -85,6 +88,7 @@ module Kitchen
       end
 
       # @param state [Hash] verified source
+      # @yieldparam image [String] final local image ID for pre-push checks
       # @return [void]
       def check_source!(state)
         format = "{{.Id}} {{.Config.Image}} {{.Platform}} {{.State.Running}} {{len .Mounts}}"

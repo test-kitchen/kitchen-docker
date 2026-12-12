@@ -12,6 +12,7 @@
 # limitations under the License.
 
 require_relative "publisher"
+require_relative "hardened_verifier"
 
 module Kitchen
   module Docker
@@ -25,7 +26,7 @@ module Kitchen
         def publish(state)
           check_preparation!
           check_verification!(state)
-          reference = @publisher.publish(state)
+          reference = @publisher.publish(state) { |image| @hardened_verifier&.verify(image) }
           info("[Docker] Published #{reference}")
           reference
         end
@@ -37,6 +38,14 @@ module Kitchen
         super
         begin
           check_preparation!
+          case config[:publish_hardened_verify]
+          when true
+            @hardened_verifier = HardenedVerifier.new(self)
+          when false
+            @hardened_verifier = nil
+          else
+            raise ActionFailed, "Set publish_hardened_verify to true or false"
+          end
           @publisher = Publisher.new(self)
           extend Hook
         rescue ActionFailed => e

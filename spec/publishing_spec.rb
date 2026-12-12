@@ -13,6 +13,7 @@
 
 require "spec_helper"
 require "kitchen/provisioner/dummy"
+require "kitchen/verifier/dummy"
 require "kitchen/verifier/shell"
 require "tmpdir"
 
@@ -31,13 +32,18 @@ describe Kitchen::Driver::Docker, "publication" do
     { publish_ready: true, publish_repository: repository, publish_version: "1.2.3",
       dockerfile: __FILE__, build_context: false, run_command: "sleep infinity", socket: nil, wait_for_transport: false }
   end
-  let(:transport) { Kitchen::Transport::Docker.new }
+  let(:transport) { Kitchen::Transport::Docker.new(socket: nil) }
+  let(:verifier) { Kitchen::Verifier::Shell.new(remote_exec: true, command: "test -f /release-marker") }
+  let(:platform) { Kitchen::Platform.new(name: "linux") }
   let(:driver) do
     described_class.new(config).tap do |d|
-      instance = instance_double(Kitchen::Instance, transport: transport)
+      instance = instance_double(Kitchen::Instance, transport: transport, verifier: verifier, platform: platform,
+        name: "default-linux", logger: Kitchen.logger)
       allow(d).to receive(:windows_os?).and_return(false)
       allow(d).to receive(:info)
       allow(d).to receive(:warn)
+      transport.finalize_config!(instance)
+      verifier.finalize_config!(instance)
       d.finalize_config!(instance)
     end
   end
@@ -88,6 +94,41 @@ describe Kitchen::Driver::Docker, "publication" do
   it "requires an attached transport for streamed commands" do
     allow(self).to receive(:transport).and_return(Kitchen::Transport::Docker.new(detach: true))
     expect(driver).not_to respond_to(:publish)
+  end
+
+  context "with hardened verification enabled" do
+    before { config[:publish_hardened_verify] = true }
+
+    it "rejects host-side Shell verification before a clean build can start" do
+      allow(self).to receive(:verifier).and_return(Kitchen::Verifier::Shell.new)
+      expect(driver).not_to respond_to(:publish)
+      expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /remote_exec: true/)
+    end
+
+    it "rejects a verifier other than the built-in Shell verifier" do
+      allow(self).to receive(:verifier).and_return(Kitchen::Verifier::Dummy.new)
+      expect(driver).not_to respond_to(:publish)
+    end
+
+    it "rejects an empty guest command" do
+      allow(self).to receive(:verifier).and_return(Kitchen::Verifier::Shell.new(remote_exec: true, command: " "))
+      expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /non-empty guest shell command/)
+    end
+
+    it "rejects a transport that would restore capabilities on exec" do
+      allow(self).to receive(:transport).and_return(Kitchen::Transport::Docker.new(socket: nil, privileged: true))
+      expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /without detach, tty or privileged/)
+    end
+
+    it "rejects a transport connecting to a different Docker socket" do
+      allow(self).to receive(:transport).and_return(Kitchen::Transport::Docker.new(socket: "unix:///wrong.sock"))
+      expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /matching Docker client settings/)
+    end
+
+    it "rejects a string in place of the opt-in boolean" do
+      config[:publish_hardened_verify] = "true"
+      expect { driver.create({}) }.to raise_error(Kitchen::ActionFailed, /true or false/)
+    end
   end
 
   it "marks only a fresh build, never a reused image or container" do
@@ -158,6 +199,10 @@ describe Kitchen::Driver::Docker, "publication" do
           next failures.fetch("trivy").call
         end
 
+        if argv.last.is_a?(Hash)
+          @exec_options = argv.pop
+          argv = Shellwords.split(argv.fetch(0))
+        end
         docker_prefix = prefix.dup
         docker_prefix += ["-H", docker_host] if docker_host && !argv.include?("context")
         expect(argv.shift(docker_prefix.size)).to eq docker_prefix
@@ -173,7 +218,95 @@ describe Kitchen::Driver::Docker, "publication" do
       expect(calls.last).to start_with("run", "--rm", "--pull=never", "--network=none")
       expect(calls.last.last).to eq reference
       expect(@local).to eq image
-      expect(calls.map(&:first)).not_to include("context", "trivy")
+      expect(calls.map(&:first)).not_to include("context", "trivy", "create", "start", "exec")
+    end
+
+    context "with hardened verification" do
+      let(:verification_id) { "e" * 64 }
+      let(:verification_name) { "kitchen-hardened-12345678-1234-1234-1234-1234567890ab" }
+      let(:cleanup) { ["container", "rm", "--force", "--volumes", verification_id] }
+      let(:capture_result) { result(verification_id) }
+      let(:exec_result) do
+        result.tap { |command| allow(command).to receive_messages(error!: nil, execution_time: 1) }
+      end
+
+      before do
+        config[:publish_hardened_verify] = true
+        allow(SecureRandom).to receive(:uuid).and_return(verification_name.delete_prefix("kitchen-hardened-"))
+        allow(self).to receive(:respond_to_docker).and_wrap_original do |original, args|
+          case args.first
+          when "create" then capture_result
+          when "start" then result
+          when "exec" then exec_result
+          else
+            args == cleanup ? result : original.call(args)
+          end
+        end
+      end
+
+      it "runs the configured verifier against the committed image before any tag or push" do
+        expect(driver.publish(state.freeze)).to eq reference
+        create = ["create", "--name", verification_name, "--label", "org.test-kitchen.hardened-verification=#{verification_name}",
+          "--pull=never", "--network=none", "--read-only",
+          "--cap-drop=ALL", "--security-opt=no-new-privileges", image]
+        execute = ["exec", "-i", "-u", "kitchen", verification_id, "/bin/bash", "-c",
+          "exec /bin/bash /dev/fd/3 3<&0 </dev/null"]
+        commit_index = calls.index(["commit", container_id])
+        expect(calls.slice(commit_index, 5)).to eq [calls[commit_index], create, ["start", verification_id], execute, cleanup]
+        expect(@exec_options[:input]).to eq verifier[:command]
+        expect(calls.drop(commit_index + 5)).to include(["tag", image, tag], ["push", tag])
+        expect(calls.last.last).to eq reference
+      end
+
+      it "cleans up the fresh container and skips tagging and pushing if the verifier fails" do
+        allow(exec_result).to receive(:error!).and_raise(Mixlib::ShellOut::ShellCommandFailed, "verifier exited 47")
+        expect { driver.publish(state.freeze) }.to raise_error(Kitchen::ActionFailed, /Hardened image verification failed: .*47/)
+        expect(calls.last).to eq cleanup
+        expect(calls.map(&:first)).not_to include("tag", "push", "pull")
+        expect(@local).to be_nil
+        expect(@remote).to be_nil
+      end
+
+      it "finds the owned container by name and cleans up by ID if create returns an invalid ID" do
+        allow(self).to receive(:capture_result).and_return(result("invalid ID"))
+        expect(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", anything, verification_name])
+          .and_return(result("#{verification_id} #{verification_name}"))
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /did not return a hardened verification container ID/)
+        expect(calls.last).to eq cleanup
+        expect(calls.map(&:first)).not_to include("exec", "tag", "push")
+      end
+
+      it "treats a confirmed missing container as already cleaned up after a create failure" do
+        allow(self).to receive(:capture_result).and_return(result(status: 1))
+        allow(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", anything, verification_name])
+          .and_return(result(status: 1, stderr: "Error response from daemon: No such container: #{verification_name}"))
+        expect(driver).not_to receive(:warn)
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Docker create failed/)
+        expect(calls).not_to include(cleanup)
+      end
+
+      it "leaves an unrelated container with the same name alone after a lost create response" do
+        allow(self).to receive(:capture_result).and_raise(Mixlib::ShellOut::CommandTimeout, "lost acknowledgement")
+        allow(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", anything, verification_name])
+          .and_return(result(verification_id))
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Could not run Docker create/)
+        expect(calls).not_to include(cleanup)
+        expect(calls.map(&:first)).not_to include("tag", "push")
+      end
+
+      it "keeps the verifier failure when container cleanup also fails" do
+        allow(exec_result).to receive(:error!).and_raise(Mixlib::ShellOut::ShellCommandFailed, "verifier exited 47")
+        allow(self).to receive(:respond_to_docker).with(cleanup).and_return(result(status: 1))
+        expect(driver).to receive(:warn).with(/Could not remove hardened verification container/)
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /verifier exited 47/)
+        expect(calls.map(&:first)).not_to include("tag", "push")
+      end
+
+      it "blocks publication when Docker cannot confirm cleanup after a successful verifier" do
+        allow(self).to receive(:respond_to_docker).with(cleanup).and_return(result(status: 1))
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Docker container failed for #{verification_name}/)
+        expect(calls.map(&:first)).not_to include("tag", "push")
+      end
     end
 
     context "with a custom Docker client" do
