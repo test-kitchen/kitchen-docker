@@ -14,6 +14,7 @@
 require "digest" unless defined?(Digest)
 require "tmpdir" unless defined?(Dir.mktmpdir)
 require_relative "image_scan"
+require_relative "publication_evidence"
 
 module Kitchen
   module Docker
@@ -42,6 +43,7 @@ module Kitchen
 
         @image_scan = ImageScan.new(driver) if driver[:publish_scan]
         @tag = "#{@repository}:#{@version}"
+        @evidence = PublicationEvidence.from_config(driver, @tag)
       end
 
       # @param state [Hash] verified source
@@ -67,11 +69,11 @@ module Kitchen
         image = docker("commit", state[:container_id])
         raise ActionFailed, "Docker did not return a commit ID" unless /\A#{DIGEST}\z/.match?(image)
 
-        @image_scan&.scan(image, docker_host: @docker_host)
+        scan_summary = @image_scan&.scan(image, docker_host: @docker_host)
         pre_push_check&.call(image)
         raise ActionFailed, "Local tag #{@tag} already exists" if local_id
 
-        push(image)
+        @evidence ? @evidence.publish(image, scan_summary: scan_summary) { push(image) } : push(image)
       ensure
         @docker_host = nil
       end
