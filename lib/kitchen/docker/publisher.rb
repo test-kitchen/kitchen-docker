@@ -13,6 +13,7 @@
 
 require "digest" unless defined?(Digest)
 require "tmpdir" unless defined?(Dir.mktmpdir)
+require_relative "image_scan"
 
 module Kitchen
   module Docker
@@ -35,27 +36,42 @@ module Kitchen
         @repository = driver[:publish_repository]
         @version = driver[:publish_version]
         validate_destination!
+        unless [true, false].include?(driver[:publish_scan])
+          raise ActionFailed, "Set publish_scan to true or false"
+        end
+
+        @image_scan = ImageScan.new(driver) if driver[:publish_scan]
         @tag = "#{@repository}:#{@version}"
       end
 
       # @param state [Hash] verified source
       # @return [String] repository pinned to its registry digest
       def publish(state)
-        check_source!(state)
         with_tag_lock do
-          raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
-          raise ActionFailed, "Local tag #{@tag} already exists" if local_id
-
-          image = docker("commit", state[:container_id])
-          raise ActionFailed, "Docker did not return a commit ID" unless /\A#{DIGEST}\z/.match?(image)
-
-          raise ActionFailed, "Local tag #{@tag} already exists" if local_id
-
-          push(image)
+          publish_locked(state)
         end
       end
 
       private
+
+      # @param state [Hash] verified source
+      # @return [String] verified digest reference
+      def publish_locked(state)
+        @docker_host = @image_scan&.docker_host
+        check_source!(state)
+        raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
+        raise ActionFailed, "Local tag #{@tag} already exists" if local_id
+
+        image = docker("commit", state[:container_id])
+        raise ActionFailed, "Docker did not return a commit ID" unless /\A#{DIGEST}\z/.match?(image)
+
+        @image_scan&.scan(image, docker_host: @docker_host)
+        raise ActionFailed, "Local tag #{@tag} already exists" if local_id
+
+        push(image)
+      ensure
+        @docker_host = nil
+      end
 
       # @return [void]
       def validate_destination!
@@ -158,7 +174,7 @@ module Kitchen
       # @param missing [String, nil] precise diagnostic for an absent tag
       # @return [String, nil] stdout, or nil for an absent tag
       def docker(*args, missing: nil)
-        @driver.docker_capture(*args, subject: @tag, missing: missing)
+        @driver.docker_capture(*args, subject: @tag, missing: missing, host: @docker_host || @driver[:socket])
       end
     end
   end

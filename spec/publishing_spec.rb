@@ -111,6 +111,7 @@ describe Kitchen::Driver::Docker, "publication" do
     let(:pulled) { image }
     let(:prefix) { ["docker"] }
     let(:failures) { {} }
+    let(:docker_host) { nil }
 
     def result(stdout = "", status: 0, stderr: "")
       instance_double(Mixlib::ShellOut, run_command: nil, exitstatus: status, stdout: stdout, stderr: stderr)
@@ -122,6 +123,7 @@ describe Kitchen::Driver::Docker, "publication" do
 
       case args.first
       when "container" then result(args.fetch(3).include?(".Config.Env") ? env_names : source)
+      when "context" then result(docker_host)
       when "commit" then result("#{image}\n", stderr: "warning")
       when "tag"
         @local = args[1]
@@ -151,7 +153,14 @@ describe Kitchen::Driver::Docker, "publication" do
 
     before do
       allow(Mixlib::ShellOut).to receive(:new) do |*argv|
-        expect(argv.shift(prefix.size)).to eq prefix
+        if argv.first == "trivy"
+          calls << argv
+          next failures.fetch("trivy").call
+        end
+
+        docker_prefix = prefix.dup
+        docker_prefix += ["-H", docker_host] if docker_host && !argv.include?("context")
+        expect(argv.shift(docker_prefix.size)).to eq docker_prefix
         calls << argv
         respond_to_docker(argv)
       end
@@ -164,6 +173,7 @@ describe Kitchen::Driver::Docker, "publication" do
       expect(calls.last).to start_with("run", "--rm", "--pull=never", "--network=none")
       expect(calls.last.last).to eq reference
       expect(@local).to eq image
+      expect(calls.map(&:first)).not_to include("context", "trivy")
     end
 
     context "with a custom Docker client" do
@@ -195,7 +205,8 @@ describe Kitchen::Driver::Docker, "publication" do
       { publish_repository: "registry.example.org:99999/repo" }, { publish_repository: "secret@registry.example.org/app" },
       { publish_repository: "registry.example.org/a:tag" }, { publish_repository: "registry.example.org/a;pwd" },
       { publish_version: "latest" }, { publish_version: "1.2" }, { publish_version: "1.2.3\npwd" },
-      { publish_version: nil }, { publish_version: 1.2 }
+      { publish_version: nil }, { publish_version: 1.2 }, { publish_scan: "true" },
+      { publish_scan: true, publish_scan_severity: "HIGH,LOW" }
     ].each do |change|
       it "rejects #{change.keys.first} set to #{change.values.first.inspect}" do
         config.merge!(change)
@@ -280,6 +291,100 @@ describe Kitchen::Driver::Docker, "publication" do
       failures["commit"] = -> { result("warning #{image}") }
       expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /commit ID/)
       expect(calls.map(&:first)).not_to include("tag")
+    end
+
+    context "with the Trivy publication gate" do
+      let(:docker_host) { "unix:///path with spaces/docker.sock" }
+      let(:findings) { [] }
+      let(:report_image) { image }
+      let(:report) do
+        JSON.generate("SchemaVersion" => 2, "ArtifactType" => "container_image",
+          "Metadata" => { "ImageID" => report_image }, "Results" => findings)
+      end
+
+      before do
+        config.merge!(publish_scan: true)
+        failures["trivy"] = -> { result(report, stderr: "fake-secret-from-stderr") }
+      end
+
+      def expect_unpublished(message)
+        expect { driver.publish(state.freeze) }.to raise_error(Kitchen::ActionFailed, message) do |error|
+          expect(error.cause).to be_nil
+        end
+        expect(calls.map(&:first)).not_to include("tag", "push", "run")
+        expect(@local).to be_nil
+        expect(@remote).to be_nil
+      end
+
+      it "scans the exact committed ID on the publishing endpoint before tagging" do
+        findings << { "Vulnerabilities" => [{ "Severity" => "MEDIUM" }] }
+        expect(driver.publish(state.freeze)).to eq reference
+        commit = calls.index(["commit", container_id])
+        scan = calls.index { |argv| argv.first == "trivy" }
+        expect(scan).to eq(commit + 1)
+        expect(calls[scan]).to start_with("trivy", "image", "--image-src", "docker", "--docker-host", docker_host)
+        expect(calls[scan]).to include("--scanners", "vuln,secret", "--image-config-scanners", "secret", "--format", "json")
+        expect(calls[scan][-2]).to eq(image)
+        options = calls[scan].last
+        expect(options[:environment]["TMPDIR"]).to eq(options[:cwd])
+        expect(File.exist?(options[:cwd])).to be(false)
+        expect(calls.index(["tag", image, tag])).to be > scan
+      end
+
+      it "applies the vulnerability threshold inclusively" do
+        config.merge!(publish_scan_severity: "MEDIUM")
+        findings << { "Vulnerabilities" => [{ "Severity" => "LOW" }, { "Severity" => "MEDIUM" }, { "Severity" => "HIGH" }] }
+        expect_unpublished("Trivy blocked publication (2 vulnerabilities at MEDIUM or higher, 0 secrets)")
+      end
+
+      it "blocks even low severity secrets at the highest vulnerability threshold without printing matches" do
+        config.merge!(publish_scan_severity: "CRITICAL")
+        findings << { "Secrets" => [{ "Severity" => "LOW", "Match" => "fake-secret-from-stdout" }] }
+        expect_unpublished("Trivy blocked publication (0 vulnerabilities at CRITICAL or higher, 1 secrets)")
+      end
+
+      it "blocks on a nonzero scanner exit even if stdout contains a passing report" do
+        failures["trivy"] = -> { result(report, status: 1, stderr: "fake-secret-from-stderr") }
+        expect_unpublished("Trivy could not complete the image scan")
+      end
+
+      it "blocks on a malformed report without exposing it or its parser error" do
+        failures["trivy"] = -> { result("fake-secret-from-stdout") }
+        expect_unpublished("Trivy returned an invalid image scan report")
+      end
+
+      it "blocks on a report for a different image" do
+        allow(self).to receive(:report_image).and_return(base)
+        expect_unpublished("Trivy did not return a report for the committed Docker image")
+      end
+
+      it "exposes only safe summary fields to subsequent publication steps" do
+        findings << { "Vulnerabilities" => [{ "Severity" => "LOW", "Description" => "fake-sensitive-data" }] }
+        summary = Kitchen::Docker::ImageScan.new(driver).scan(image, docker_host: docker_host)
+        expect(summary).to eq(image_id: image, vulnerability_severity: "HIGH", blocking_vulnerabilities: 0, secrets: 0)
+        expect(summary).to be_frozen
+      end
+
+      it "blocks if a vulnerability has an unrecognised severity" do
+        findings << { "Vulnerabilities" => [{ "Severity" => "fake-sensitive-data" }] }
+        expect_unpublished("Trivy returned an invalid vulnerability severity")
+      end
+
+      it "blocks on a missing scanner" do
+        failures["trivy"] = -> { raise Errno::ENOENT, "fake-secret" }
+        expect_unpublished("Trivy was not found on PATH")
+      end
+
+      it "blocks on scanner timeouts" do
+        failures["trivy"] = -> { raise Mixlib::ShellOut::CommandTimeout, "fake-secret" }
+        expect_unpublished("Trivy image scan timed out")
+      end
+
+      it "fails closed when the Docker endpoint cannot be used by Trivy" do
+        allow(self).to receive(:docker_host).and_return("ssh://someone@example.com")
+        expect_unpublished("Trivy requires a Docker Unix socket or a TCP endpoint without TLS")
+        expect(calls.map(&:first)).to eq(["context"])
+      end
     end
 
     it "recovers a tag installed before Docker lost its acknowledgement" do

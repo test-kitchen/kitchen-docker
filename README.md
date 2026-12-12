@@ -211,6 +211,8 @@ platforms:
 | `package_name` | the instance name, tagged `latest` | Image `kitchen package` commits the container to. |
 | `publish_ready` | `false` | Enable publication for a [fresh, reusable Linux container](#publishing-a-verified-linux-image). |
 | `publish_repository` | *(none)* | Registry host, optional port and lowercase repository path, without a scheme, credentials, tag or digest. |
+| `publish_scan` | `false` | Require a successful local Trivy vulnerability and secret scan before tagging or pushing a committed image. |
+| `publish_scan_severity` | `"HIGH"` | Minimum severity of vulnerabilities that block publication when scanning is enabled. Any detected secret blocks publication. |
 | `publish_version` | *(none)* | Exact version string, for example `"1.2.3"` or `"v1.2.3-rc.1"`. |
 | `docker_platform` | *(none)* | Target architecture, passed as `--platform` to both build and run — e.g. `linux/arm64`. |
 
@@ -485,6 +487,26 @@ container without networking. It keeps the local tag and reports the full
 ```sh
 docker run --rm --network none --entrypoint test "$PUBLISHED_REFERENCE" -f /release-marker
 ```
+
+### Scan before publishing
+
+Install [Trivy](https://trivy.dev/docs/latest/) on the Kitchen host and add
+`publish_scan: true` to the driver configuration. Set
+`publish_scan_severity` to `UNKNOWN`, `LOW`, `MEDIUM`, `HIGH` (the default),
+or `CRITICAL`. Vulnerabilities at or above that threshold and any detected
+secret in the image filesystem or image configuration block publication.
+
+The scan uses the full ID from Docker commit and the publisher's resolved
+Docker endpoint. Trivy needs access to that Unix socket or TCP endpoint
+without TLS as the user running Kitchen. Trivy can download or refresh its
+vulnerability databases during a scan. It uses the usual database cache and
+honours `TRIVY_CACHE_DIR`, `TRIVY_DB_REPOSITORY` and
+`TRIVY_JAVA_DB_REPOSITORY`. Project Trivy configuration and ignore files
+cannot override the publication policy.
+
+Findings, a missing scanner, a timeout or an unusable report stop publication
+before tagging or pushing. Kitchen keeps the source container after a
+failed scan. The error shows only finding counts or a scanner failure message.
 
 **Before publishing**
 
