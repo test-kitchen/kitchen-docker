@@ -23,7 +23,7 @@ module Kitchen
       CLIENT_OPTIONS = %i{binary socket tls tls_verify tls_cacert tls_cert tls_key use_sudo sudo_command}.freeze
       # Full container IDs returned by the Docker CLI.
       CONTAINER_ID = /\A[a-f0-9]{64}\z/
-      # Identifies our container when Docker loses the create response.
+      # Identifies the container created for this verification attempt.
       OWNER_LABEL = "org.test-kitchen.hardened-verification".freeze
 
       # @param driver [Kitchen::Driver::Docker] configured publication driver
@@ -35,25 +35,36 @@ module Kitchen
       end
 
       # @param image [String] full image ID from Docker commit
+      # @param source_id [String] original container that is being published
       # @return [void]
-      def verify(image)
+      def verify(image, source_id:)
         name = "kitchen-hardened-#{SecureRandom.uuid}"
         @driver.info("[Docker] Verifying the committed image under the hardened profile")
-        candidate = docker(name, "create", "--name", name, "--label", "#{OWNER_LABEL}=#{name}",
-          "--pull=never", "--network=none", "--read-only",
-          "--cap-drop=ALL", "--security-opt=no-new-privileges", image)
-        raise ActionFailed, "Docker did not return a hardened verification container ID" unless CONTAINER_ID.match?(candidate)
-
-        id = candidate
+        id = create_container(name, image, source_id)
         docker(name, "start", id)
         @verifier.call(container_id: id, docker_publish_container_id: id, docker_hardened_verification: true)
       rescue Transport::TransportFailed => e
         raise ActionFailed, "Hardened image verification failed: #{e.message}"
       ensure
-        remove_container(name, id, $!) if name
+        remove_container(name, id, image, source_id, $!) if name
       end
 
       private
+
+      # @param name [String] unique name and ownership label value for this attempt
+      # @param image [String] full image ID from Docker commit
+      # @param source_id [String] original container that is being published
+      # @return [String] ID of the owned container
+      def create_container(name, image, source_id)
+        candidate = docker(name, "create", "--name", name, "--label", "#{OWNER_LABEL}=#{name}",
+          "--pull=never", "--network=none", "--read-only",
+          "--cap-drop=ALL", "--security-opt=no-new-privileges", image)
+        raise ActionFailed, "Docker returned the source container ID for hardened verification" if candidate == source_id
+        raise ActionFailed, "Docker did not return a hardened verification container ID" unless CONTAINER_ID.match?(candidate)
+
+        owned_container_id(name, candidate, image, source_id) ||
+          raise(ActionFailed, "Docker did not find the created hardened verification container #{name}")
+      end
 
       # @return [void]
       def check_verifier!
@@ -82,14 +93,16 @@ module Kitchen
 
       # @param name [String] private container name, known even if create loses its response
       # @param id [String, nil] validated ID when create was acknowledged
+      # @param image [String] full image ID from Docker commit
+      # @param source_id [String] original container that is being published
       # @param verification_error [Exception, nil] an error to preserve during cleanup
       # @return [void]
-      def remove_container(name, id, verification_error)
-        id ||= created_container_id(name)
-        return unless id
+      def remove_container(name, id, image, source_id, verification_error)
+        owned_id = owned_container_id(name, id || name, image, source_id)
+        return unless owned_id
 
-        docker(name, "container", "rm", "--force", "--volumes", id,
-          missing: "Error response from daemon: No such container: #{id}")
+        docker(name, "container", "rm", "--force", "--volumes", owned_id,
+          missing: "Error response from daemon: No such container: #{owned_id}")
       rescue ActionFailed
         raise unless verification_error
 
@@ -97,13 +110,23 @@ module Kitchen
       end
 
       # @param name [String] private container name
-      # @return [String, nil] ID only if the container has our ownership label
-      def created_container_id(name)
-        format = %({{.Id}} {{index .Config.Labels "#{OWNER_LABEL}"}})
-        output = docker(name, "container", "inspect", "--format", format, name,
-          missing: "Error response from daemon: No such container: #{name}")
-        id, owner = output.to_s.split
-        id if owner == name && CONTAINER_ID.match?(id)
+      # @param target [String] returned container ID, or name after an inconclusive create
+      # @param image [String] full image ID from Docker commit
+      # @param source_id [String] original container that is being published
+      # @return [String, nil] ID of the owned container or nil for confirmed absence
+      def owned_container_id(name, target, image, source_id)
+        format = %({{.Id}} {{.Image}} {{.Name}} {{index .Config.Labels "#{OWNER_LABEL}"}})
+        output = docker(name, "container", "inspect", "--format", format, target,
+          missing: "Error response from daemon: No such container: #{target}")
+        return unless output
+
+        id = output.split.first
+        unless CONTAINER_ID.match?(id) && id != source_id && [name, id].include?(target) &&
+            output == "#{id} #{image} /#{name} #{name}"
+          raise ActionFailed, "Docker could not confirm ownership of hardened verification container #{name}"
+        end
+
+        id
       end
 
       # @param name [String] temporary container name for diagnostics

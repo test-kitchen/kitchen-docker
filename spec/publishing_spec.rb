@@ -224,6 +224,10 @@ describe Kitchen::Driver::Docker, "publication" do
     context "with hardened verification" do
       let(:verification_id) { "e" * 64 }
       let(:verification_name) { "kitchen-hardened-12345678-1234-1234-1234-1234567890ab" }
+      let(:inspect_format) { '{{.Id}} {{.Image}} {{.Name}} {{index .Config.Labels "org.test-kitchen.hardened-verification"}}' }
+      let(:inspect_created) { ["container", "inspect", "--format", inspect_format, verification_id] }
+      let(:inspect_name) { ["container", "inspect", "--format", inspect_format, verification_name] }
+      let(:owned_container) { "#{verification_id} #{image} /#{verification_name} #{verification_name}" }
       let(:cleanup) { ["container", "rm", "--force", "--volumes", verification_id] }
       let(:capture_result) { result(verification_id) }
       let(:exec_result) do
@@ -234,12 +238,15 @@ describe Kitchen::Driver::Docker, "publication" do
         config[:publish_hardened_verify] = true
         allow(SecureRandom).to receive(:uuid).and_return(verification_name.delete_prefix("kitchen-hardened-"))
         allow(self).to receive(:respond_to_docker).and_wrap_original do |original, args|
-          case args.first
-          when "create" then capture_result
-          when "start" then result
-          when "exec" then exec_result
+          case args
+          when inspect_created then result(owned_container)
+          when cleanup, ["start", verification_id] then result
           else
-            args == cleanup ? result : original.call(args)
+            case args.first
+            when "create" then capture_result
+            when "exec" then exec_result
+            else original.call(args)
+            end
           end
         end
       end
@@ -252,9 +259,10 @@ describe Kitchen::Driver::Docker, "publication" do
         execute = ["exec", "-i", "-u", "kitchen", verification_id, "/bin/bash", "-c",
           "exec /bin/bash /dev/fd/3 3<&0 </dev/null"]
         commit_index = calls.index(["commit", container_id])
-        expect(calls.slice(commit_index, 5)).to eq [calls[commit_index], create, ["start", verification_id], execute, cleanup]
+        expect(calls.slice(commit_index, 7)).to eq [calls[commit_index], create, inspect_created,
+                                                   ["start", verification_id], execute, inspect_created, cleanup]
         expect(@exec_options[:input]).to eq verifier[:command]
-        expect(calls.drop(commit_index + 5)).to include(["tag", image, tag], ["push", tag])
+        expect(calls.drop(commit_index + 7)).to include(["tag", image, tag], ["push", tag])
         expect(calls.last.last).to eq reference
       end
 
@@ -269,8 +277,7 @@ describe Kitchen::Driver::Docker, "publication" do
 
       it "finds the owned container by name and cleans up by ID if create returns an invalid ID" do
         allow(self).to receive(:capture_result).and_return(result("invalid ID"))
-        expect(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", anything, verification_name])
-          .and_return(result("#{verification_id} #{verification_name}"))
+        expect(self).to receive(:respond_to_docker).with(inspect_name).and_return(result(owned_container))
         expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /did not return a hardened verification container ID/)
         expect(calls.last).to eq cleanup
         expect(calls.map(&:first)).not_to include("exec", "tag", "push")
@@ -278,7 +285,7 @@ describe Kitchen::Driver::Docker, "publication" do
 
       it "treats a confirmed missing container as already cleaned up after a create failure" do
         allow(self).to receive(:capture_result).and_return(result(status: 1))
-        allow(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", anything, verification_name])
+        allow(self).to receive(:respond_to_docker).with(inspect_name)
           .and_return(result(status: 1, stderr: "Error response from daemon: No such container: #{verification_name}"))
         expect(driver).not_to receive(:warn)
         expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Docker create failed/)
@@ -287,9 +294,48 @@ describe Kitchen::Driver::Docker, "publication" do
 
       it "leaves an unrelated container with the same name alone after a lost create response" do
         allow(self).to receive(:capture_result).and_raise(Mixlib::ShellOut::CommandTimeout, "lost acknowledgement")
-        allow(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", anything, verification_name])
-          .and_return(result(verification_id))
+        allow(self).to receive(:respond_to_docker).with(inspect_name)
+          .and_return(result("#{verification_id} #{image} /#{verification_name} other-owner"))
         expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Could not run Docker create/)
+        expect(calls).not_to include(cleanup)
+        expect(calls.map(&:first)).not_to include("tag", "push")
+      end
+
+      it "never starts, verifies or removes the source ID returned by Docker create" do
+        allow(self).to receive(:capture_result).and_return(result(container_id))
+        allow(self).to receive(:respond_to_docker).with(inspect_name)
+          .and_return(result("#{container_id} #{image} /#{verification_name} #{verification_name}"))
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /returned the source container ID/)
+        expect(calls).not_to include(["container", "inspect", "--format", inspect_format, container_id])
+        expect(calls.map { |args| args.first(2) }).not_to include(%w{container rm})
+        expect(calls.map(&:first)).not_to include("start", "exec", "tag", "push")
+      end
+
+      it "rejects an unrelated valid ID and cleans up only the container owned by the attempt" do
+        unrelated = "f" * 64
+        allow(self).to receive(:capture_result).and_return(result(unrelated))
+        allow(self).to receive(:respond_to_docker).with(["container", "inspect", "--format", inspect_format, unrelated])
+          .and_return(result("#{unrelated} #{image} /elsewhere other-owner"))
+        allow(self).to receive(:respond_to_docker).with(inspect_name).and_return(result(owned_container))
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /could not confirm ownership/)
+        expect(calls.select { |args| args.first(2) == %w{container rm} }).to eq [cleanup]
+        expect(calls.map(&:first)).not_to include("start", "exec", "tag", "push")
+      end
+
+      it "rejects a matching name and label on a container from a different image" do
+        other_image = result(owned_container.sub(image, base))
+        allow(self).to receive(:respond_to_docker).with(inspect_created).and_return(other_image)
+        allow(self).to receive(:respond_to_docker).with(inspect_name).and_return(other_image)
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /could not confirm ownership/)
+        expect(calls).not_to include(cleanup)
+        expect(calls.map(&:first)).not_to include("start", "exec", "tag", "push")
+      end
+
+      it "leaves a renamed verification container alone and skips push" do
+        renamed = "#{verification_id} #{image} /different-name #{verification_name}"
+        allow(self).to receive(:respond_to_docker).with(inspect_created).and_return(result(owned_container), result(renamed))
+        expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /could not confirm ownership/)
+        expect(calls.map(&:first)).to include("exec")
         expect(calls).not_to include(cleanup)
         expect(calls.map(&:first)).not_to include("tag", "push")
       end

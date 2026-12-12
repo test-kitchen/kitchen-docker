@@ -26,7 +26,7 @@ module Kitchen
         def publish(state)
           check_preparation!
           check_verification!(state)
-          reference = @publisher.publish(state) { |image| @hardened_verifier&.verify(image) }
+          reference = @publisher.publish(state) { |image| @hardened_verifier&.verify(image, source_id: state[:container_id]) }
           info("[Docker] Published #{reference}")
           reference
         end
