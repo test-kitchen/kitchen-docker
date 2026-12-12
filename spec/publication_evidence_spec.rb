@@ -25,12 +25,18 @@ describe Kitchen::Docker::PublicationEvidence do
       publish_cosign_issuer: "https://example.org" }
   end
   let(:scan_policy) { described_class::SCAN_POLICY }
+  let(:signature_type) { "https://sigstore.dev/cosign/sign/v1" }
   let(:evidence) { described_class.from_config(driver, tag) }
   let(:calls) { [] }
   let(:predicates) { {} }
   let(:failure) { nil }
   let(:verified_digest) { digest }
   let(:verified_predicate) { nil }
+  let(:signed_digest) { digest }
+  let(:signed_subject) { { digest: { sha256: signed_digest }, annotations: {} } }
+  let(:sign_statement) do
+    { _type: "https://in-toto.io/Statement/v1", predicateType: signature_type, subject: [signed_subject], predicate: {} }
+  end
   let(:sbom_format) { "CycloneDX" }
   let(:summary) do
     { image_id: image, vulnerability_severity: "HIGH", blocking_vulnerabilities: 0,
@@ -74,12 +80,18 @@ describe Kitchen::Docker::PublicationEvidence do
       predicates[args.fetch(args.index("--type") + 1)] = JSON.parse(File.read(args.fetch(args.index("--predicate") + 1)))
     elsif command == "verify-attestation"
       type = args.fetch(args.index("--type") + 1)
+      return encode_statement(sign_statement) if type == signature_type
+
       statement = { predicateType: type == "cyclonedx" ? described_class::CYCLONEDX : type,
                     subject: [{ name: repository, digest: { sha256: verified_digest } }],
                     predicate: verified_predicate || predicates.fetch(type) }
-      return JSON.generate(payload: Base64.strict_encode64(JSON.generate(statement))) + "\n"
+      return encode_statement(statement)
     end
     ""
+  end
+
+  def encode_statement(statement)
+    JSON.generate(payloadType: "application/vnd.in-toto+json", payload: Base64.strict_encode64(JSON.generate(statement))) + "\n"
   end
 
   it "generates the SBOM before the push and publishes only the safe predicates to the verified digest" do
@@ -88,10 +100,10 @@ describe Kitchen::Docker::PublicationEvidence do
       expect(Dir.glob("#{@root}/**/image.tar")).to be_empty
       reference
     end).to eq(reference)
-    expect(calls.drop(3).map { |_, command, *| command }).to eq(%w{attest verify-attestation attest verify-attestation sign verify})
+    expect(calls.drop(3).map { |_, command, *| command }).to eq(%w{attest verify-attestation attest verify-attestation sign verify-attestation})
     expect(calls.drop(3).map(&:last).uniq).to eq([reference])
     expect(calls.last).to include("--check-claims=true", "--certificate-identity", "ci@example.org",
-      "--certificate-oidc-issuer", "https://example.org")
+      "--certificate-oidc-issuer", "https://example.org", "--type", signature_type)
     expect(predicates.fetch("cyclonedx")).to eq(bom)
     expect(predicates.fetch(scan_policy)).to eq({ "image_id" => image, "threshold" => "HIGH", "blocking_vulnerabilities" => 0, "result" => "pass" })
     expect(Dir.children(@root)).to be_empty
@@ -105,7 +117,7 @@ describe Kitchen::Docker::PublicationEvidence do
       allow(ENV).to receive(:[]).with(described_class::SIGNING_KEY).and_return("private material")
       allow(ENV).to receive(:[]).with(described_class::PUBLIC_KEY).and_return("public material")
       expect(evidence.publish(image) { reference }).to eq(reference)
-      expect(calls.map { |_, command, *| command }).to eq(%w{version sign verify})
+      expect(calls.map { |_, command, *| command }).to eq(%w{version sign verify-attestation})
       expect(calls[1]).to include("--key", "env://#{described_class::SIGNING_KEY}", "--use-signing-config=false", "--tlog-upload=false")
       expect(calls[2]).to include("--key", "env://#{described_class::PUBLIC_KEY}", "--insecure-ignore-tlog=true")
     end
@@ -170,12 +182,55 @@ describe Kitchen::Docker::PublicationEvidence do
   end
 
   context "when image signature verification fails" do
-    let(:failure) { %w{cosign verify} }
+    let(:options) { super().merge(publish_sbom: false) }
+    let(:failure) { %w{cosign verify-attestation} }
 
     it "reports the phase and verified registry reference without exposing subprocess diagnostics" do
       expect { evidence.publish(image) { reference } }
         .to raise_error(Kitchen::ActionFailed, /Cosign signature verification failed\. Recover only #{Regexp.escape(reference)}/)
       expect(Dir.glob("#{@root}/**/verified-image.json").size).to eq(1)
+    end
+  end
+
+  context "when Cosign succeeds but returns only a signed CycloneDX attestation" do
+    let(:sign_statement) { super().merge(predicateType: described_class::CYCLONEDX, predicate: bom) }
+
+    it "requires a verified image signature before completing publication" do
+      expect { evidence.publish(image) { reference } }
+        .to raise_error(Kitchen::ActionFailed, /Could not confirm the Cosign image signature.*Recover only/)
+      expect(Dir.glob("#{@root}/**/verified-image.json").size).to eq(1)
+    end
+  end
+
+  context "when Cosign returns an image signature for a different digest" do
+    let(:signed_digest) { "e" * 64 }
+
+    it "rejects the signature" do
+      expect { evidence.publish(image) { reference } }
+        .to raise_error(Kitchen::ActionFailed, /Could not confirm the Cosign image signature/)
+    end
+  end
+
+  context "when a custom attestation uses the reserved image signature type" do
+    let(:sign_statement) do
+      super().merge(_type: "https://in-toto.io/Statement/v0.1", subject: [signed_subject.merge(name: repository)])
+    end
+
+    it "rejects the custom statement" do
+      expect { evidence.publish(image) { reference } }
+        .to raise_error(Kitchen::ActionFailed, /Could not confirm the Cosign image signature/)
+    end
+  end
+
+  context "when the signing command fails" do
+    let(:failure) { %w{cosign sign} }
+
+    it "keeps the recovery receipt and evidence without running signature verification" do
+      expect { evidence.publish(image) { reference } }
+        .to raise_error(Kitchen::ActionFailed, /Cosign signing failed\. Recover only #{Regexp.escape(reference)}/)
+      expect(calls.last).to start_with("cosign", "sign")
+      expect(Dir.glob("#{@root}/**/verified-image.json").size).to eq(1)
+      expect(Dir.glob("#{@root}/**/sbom.cdx.json").size).to eq(1)
     end
   end
 

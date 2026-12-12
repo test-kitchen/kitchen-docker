@@ -614,7 +614,8 @@ re-running a clean build or pushing the version again. Unset
 `cosign attest --type <type> --predicate <file> <digest-reference>` for each
 recorded predicate, `cosign verify-attestation --type <type> <digest-reference>`
 to check it, and `cosign sign <digest-reference>` followed by
-`cosign verify <digest-reference>` for the image. Apply the original trust
+`cosign verify-attestation --type https://sigstore.dev/cosign/sign/v1 <digest-reference>`
+for the image signature. Apply the original trust
 settings to each command:
 
 * For keyless verification, pass `--certificate-identity` and
@@ -625,9 +626,10 @@ settings to each command:
   `--use-signing-config=false --tlog-upload=false` on signing commands and
   `--insecure-ignore-tlog=true` on verification commands.
 
-Compare verified predicate contents against the retained files before treating
-recovery as complete. After recovery, remove the evidence directory and use
-`kitchen destroy` when ready to remove the source.
+Compare verified predicate contents against the retained files. The image
+signature is an in-toto v1 statement with an empty predicate and a single
+unnamed subject carrying the recorded digest. After recovery, remove the
+evidence directory and use `kitchen destroy` when ready to remove the source.
 
 If source cleanup failed after a successful build, restore daemon access and retry
 `kitchen destroy`. An inconclusive container inspection leaves the cleanup

@@ -27,6 +27,8 @@ module Kitchen
       PUBLIC_KEY = "KITCHEN_DOCKER_COSIGN_PUBLIC_KEY".freeze
       # The in-toto predicate type assigned by Cosign to CycloneDX.
       CYCLONEDX = "https://cyclonedx.org/bom".freeze
+      # The reserved predicate type emitted by Cosign 3 image signing.
+      COSIGN_SIGNATURE = "https://sigstore.dev/cosign/sign/v1".freeze
       # The predicate schema for a passing pre-push vulnerability policy.
       SCAN_POLICY = "https://test-kitchen.github.io/kitchen-docker/attestations/vulnerability-policy/v1".freeze
       # Thresholds accepted by the vulnerability gate.
@@ -184,7 +186,10 @@ module Kitchen
           end
         end
         capture("Cosign signing", "cosign", "sign", *sign_args, reference)
-        capture("Cosign signature verification", "cosign", "verify", *verify_args, reference)
+        # Cosign 3's generic verify command can succeed on any trusted attestation.
+        output = capture("Cosign signature verification", "cosign", "verify-attestation", *verify_args,
+          "--type", COSIGN_SIGNATURE, reference)
+        raise ActionFailed, "Could not confirm the Cosign image signature" unless signature_matches?(output, reference)
       end
 
       # @return [Array<String>] signing flags
@@ -216,12 +221,37 @@ module Kitchen
         predicate = JSON.parse(File.read(path))
         repository, digest = reference.split("@sha256:", 2)
         subject = { "name" => repository, "digest" => { "sha256" => digest } }
-        output.each_line.any? do |line|
-          statement = JSON.parse(Base64.strict_decode64(JSON.parse(line).fetch("payload")))
+        verified_statements(output).any? do |statement|
           statement["predicateType"] == (type == "cyclonedx" ? CYCLONEDX : type) &&
             statement["subject"] == [subject] && statement["predicate"] == predicate
-        rescue JSON::ParserError, ArgumentError, TypeError, KeyError, NoMethodError
-          false
+        end
+      end
+
+      # @param output [String] Cosign's verified DSSE envelopes
+      # @param reference [String] verified repository digest
+      # @return [Boolean] a verified statement matches Cosign's image signature
+      def signature_matches?(output, reference)
+        subject = { "digest" => { "sha256" => reference.split("@sha256:", 2).last } }
+        subjects = [[subject], [subject.merge("annotations" => {})]]
+        verified_statements(output).any? do |statement|
+          statement["_type"] == "https://in-toto.io/Statement/v1" &&
+            statement["predicateType"] == COSIGN_SIGNATURE && statement["predicate"] == {} &&
+            subjects.include?(statement["subject"])
+        end
+      end
+
+      # @param output [String] Cosign's verified DSSE envelopes, one per line
+      # @return [Array<Hash>] decoded in-toto statements
+      def verified_statements(output)
+        output.each_line.filter_map do |line|
+          envelope = JSON.parse(line)
+          next unless envelope.is_a?(Hash) && envelope["payloadType"] == "application/vnd.in-toto+json" &&
+            envelope["payload"].is_a?(String)
+
+          statement = JSON.parse(Base64.strict_decode64(envelope["payload"]))
+          statement if statement.is_a?(Hash)
+        rescue JSON::ParserError, ArgumentError
+          nil
         end
       end
 
