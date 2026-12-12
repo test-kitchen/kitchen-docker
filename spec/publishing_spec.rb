@@ -445,6 +445,20 @@ describe Kitchen::Driver::Docker, "publication" do
       expect(calls).not_to include(["image", "rm", "--no-prune", tag])
     end
 
+    it "leaves a tag that appeared during evidence preparation untouched" do
+      evidence = instance_double(Kitchen::Docker::PublicationEvidence)
+      allow(Kitchen::Docker::PublicationEvidence).to receive(:from_config).and_return(evidence)
+      expect(evidence).to receive(:publish).with(image, scan_summary: nil) do |&push|
+        @local = image
+        push.call
+      end
+
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Local tag .* already exists/)
+      expect(@local).to eq image
+      expect(calls.map(&:first)).not_to include("tag", "push")
+      expect(calls).not_to include(["image", "rm", "--no-prune", tag])
+    end
+
     it "serialises different instances publishing to the same destination" do
       failures["commit"] = lambda do
         expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Already publishing/)

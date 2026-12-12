@@ -71,8 +71,6 @@ module Kitchen
 
         scan_summary = @image_scan&.scan(image, docker_host: @docker_host)
         pre_push_check&.call(image)
-        raise ActionFailed, "Local tag #{@tag} already exists" if local_id
-
         @evidence ? @evidence.publish(image, scan_summary: scan_summary) { push(image) } : push(image)
       ensure
         @docker_host = nil
@@ -135,17 +133,21 @@ module Kitchen
       # @param image [String] committed ID
       # @return [String] verified digest reference
       def push(image)
-        # A lost response can leave the tag installed even on failure.
-        docker("tag", image, @tag)
-        # A commit can be slow. Check both names again before pushing.
-        raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
-        raise ActionFailed, "Local tag #{@tag} changed" unless local_id == image
+        # Evidence preparation can take time. Protect tags created while it ran.
+        raise ActionFailed, "Local tag #{@tag} already exists" if local_id
 
-        output = docker("push", @tag)
-        verify(output, image)
-      rescue ActionFailed
-        remove_failed_tag(image)
-        raise
+        begin
+          # A lost response can leave the tag installed even on failure.
+          docker("tag", image, @tag)
+          raise ActionFailed, "Registry tag #{@tag} already exists" if registry_digest
+          raise ActionFailed, "Local tag #{@tag} changed" unless local_id == image
+
+          output = docker("push", @tag)
+          verify(output, image)
+        rescue ActionFailed
+          remove_failed_tag(image)
+          raise
+        end
       end
 
       # @param image [String] committed ID
