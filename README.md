@@ -211,8 +211,9 @@ platforms:
 | `package_name` | the instance name, tagged `latest` | Image `kitchen package` commits the container to. |
 | `publish_ready` | `false` | Enable publication for a [fresh, reusable Linux container](#publishing-a-verified-linux-image). |
 | `publish_repository` | *(none)* | Registry host, optional port and lowercase repository path, without a scheme, credentials, tag or digest. |
-| `publish_scan` | `false` | Require a successful local Trivy vulnerability and secret scan before tagging or pushing a committed image. |
-| `publish_scan_severity` | `"HIGH"` | Minimum severity of vulnerabilities that block publication when scanning is enabled. Any detected secret blocks publication. |
+| `publish_scan` | `false` | Require the selected image scanners to pass before tagging or pushing a committed image. |
+| `publish_scanners` | `["trivy"]` | Run Trivy, Docker Scout, or both when publication scanning is enabled. |
+| `publish_scan_severity` | `"HIGH"` | Minimum severity of vulnerabilities that block publication when scanning is enabled. With Trivy enabled, any detected secret blocks publication. |
 | `publish_version` | *(none)* | Exact version string, for example `"1.2.3"` or `"v1.2.3-rc.1"`. |
 | `docker_platform` | *(none)* | Target architecture, passed as `--platform` to both build and run — e.g. `linux/arm64`. |
 
@@ -490,23 +491,32 @@ docker run --rm --network none --entrypoint test "$PUBLISHED_REFERENCE" -f /rele
 
 ### Scan before publishing
 
-Install [Trivy](https://trivy.dev/docs/latest/) on the Kitchen host and add
-`publish_scan: true` to the driver configuration. Set
-`publish_scan_severity` to `UNKNOWN`, `LOW`, `MEDIUM`, `HIGH` (the default),
-or `CRITICAL`. Vulnerabilities at or above that threshold and any detected
-secret in the image filesystem or image configuration block publication.
+Set `publish_scan: true` to enable scanning. The default scanner is Trivy.
+Set `publish_scanners: ["scout"]` for Docker Scout alone or
+`publish_scanners: ["trivy", "scout"]` to require both. Kitchen runs Trivy
+first when both are enabled.
 
-The scan uses the full ID from Docker commit and the publisher's resolved
-Docker endpoint. Trivy needs access to that Unix socket or TCP endpoint
-without TLS as the user running Kitchen. Trivy can download or refresh its
-vulnerability databases during a scan. It uses the usual database cache and
-honours `TRIVY_CACHE_DIR`, `TRIVY_DB_REPOSITORY` and
-`TRIVY_JAVA_DB_REPOSITORY`. Project Trivy configuration and ignore files
-cannot override the publication policy.
+Set `publish_scan_severity` to `UNKNOWN`, `LOW`, `MEDIUM`, `HIGH` (the default),
+or `CRITICAL`. Vulnerabilities at or above that threshold block publication.
+Trivy also blocks publication on secrets in the image filesystem or configuration.
 
-Findings, a missing scanner, a timeout or an unusable report stop publication
-before tagging or pushing. Kitchen keeps the source container after a
-failed scan. The error shows only finding counts or a scanner failure message.
+Install the selected tools on the Kitchen host:
+
+- [Trivy](https://trivy.dev/docs/latest/) must be on `PATH`. It can refresh
+  its databases during a scan and honours `TRIVY_CACHE_DIR`,
+  `TRIVY_DB_REPOSITORY` and `TRIVY_JAVA_DB_REPOSITORY`. Project Trivy
+  configuration and ignore files cannot override the publication policy.
+- The [Docker Scout CLI plugin](https://docs.docker.com/scout/install/)
+  must be available to the configured Docker CLI. Sign in with a Docker ID
+  before running Scout. Scout uses Docker's
+  vulnerability matching service, which receives package URLs and layer
+  digests. See [Scout data handling](https://docs.docker.com/scout/deep-dive/data-handling/#local-analysis).
+
+The scanners use the exact committed image ID on the publisher's Docker Unix
+socket or TCP endpoint without TLS. The user running Kitchen needs direct
+access to that endpoint. Findings, scanner failures, timeouts and unusable
+Trivy reports stop publication before tagging or pushing. Kitchen keeps the
+source container and prints a summary error without raw scanner output.
 
 **Before publishing**
 

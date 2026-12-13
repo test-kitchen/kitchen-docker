@@ -17,10 +17,12 @@ require "tmpdir" unless defined?(Dir.mktmpdir)
 
 module Kitchen
   module Docker
-    # Gates publication on a local Trivy scan and returns only safe counts.
+    # Gates publication on the configured image scanners.
     class ImageScan
       # Severity order for applying the vulnerability threshold.
       SEVERITIES = %w{UNKNOWN LOW MEDIUM HIGH CRITICAL}.freeze
+      # Supported scanner names in driver configuration.
+      SCANNERS = %w{trivy scout}.freeze
       # Trivy settings that affect database preparation without changing policy.
       DB_ENV = %w{TRIVY_CACHE_DIR TRIVY_DB_REPOSITORY TRIVY_JAVA_DB_REPOSITORY}.freeze
       # Trivy scan timeout in seconds, including database preparation.
@@ -32,25 +34,64 @@ module Kitchen
       # @param driver [Kitchen::Driver::Docker] configured Docker client
       def initialize(driver)
         @driver = driver
+        @scanners = driver[:publish_scanners]
+        unless @scanners.is_a?(Array) && !@scanners.empty? && (@scanners - SCANNERS).empty? && @scanners.uniq == @scanners
+          raise ActionFailed, "Set publish_scanners to a list containing trivy, scout, or both"
+        end
+
         @severity = SEVERITIES.find { |severity| severity == driver[:publish_scan_severity] }
         raise ActionFailed, "Set publish_scan_severity to one of #{SEVERITIES.join(", ")}" unless @severity
 
         @blocking_severities = SEVERITIES.drop(SEVERITIES.index(@severity))
       end
 
-      # @return [String] effective Docker endpoint for both publication and Trivy
+      # @return [String] effective Docker endpoint for both publication and scanning
       def docker_host
         host = @driver.docker_capture("context", "inspect", "--format", CONTEXT_HOST, subject: "image scan")
         return host if host.match?(%r{\Aunix:///[^\r\n]+\z})
         return host if host.start_with?("tcp://") && !docker_tls?
 
-        raise ActionFailed, "Trivy requires a Docker Unix socket or a TCP endpoint without TLS"
+        raise ActionFailed, "Publication scanning requires a Docker Unix socket or a TCP endpoint without TLS"
       end
 
       # @param image_id [String] full ID returned by Docker commit
       # @param docker_host [String] Docker endpoint used for the commit
-      # @return [Hash] image ID, threshold and finding counts on success
+      # @return [Hash, nil] Trivy finding counts when Trivy is enabled
       def scan(image_id, docker_host:)
+        summary = scan_trivy(image_id, docker_host) if @scanners.include?("trivy")
+        scan_scout(image_id, docker_host) if @scanners.include?("scout")
+        summary
+      end
+
+      private
+
+      # @param image_id [String] committed Docker image ID
+      # @param docker_host [String] resolved Docker endpoint
+      # @return [void]
+      def scan_scout(image_id, docker_host)
+        severities = @blocking_severities.map { |severity| severity == "UNKNOWN" ? "unspecified" : severity.downcase }
+        process = Mixlib::ShellOut.new(@driver[:binary], "--host", docker_host, "scout", "cves",
+          "--exit-code", "--only-severity", severities.join(","), "local://#{image_id}",
+          environment: { "DOCKER_HOST" => docker_host, "DOCKER_CONTEXT" => nil }, timeout: TIMEOUT)
+        process.run_command
+        case process.exitstatus
+        when 0
+          nil
+        when 2
+          raise ActionFailed, "Docker Scout blocked publication (vulnerabilities at #{@severity} or higher)"
+        else
+          raise ActionFailed, "Docker Scout could not complete the image scan"
+        end
+      rescue Mixlib::ShellOut::CommandTimeout
+        raise ActionFailed, "Docker Scout image scan timed out", cause: nil
+      rescue SystemCallError, IOError
+        raise ActionFailed, "Could not run the Docker Scout image scan", cause: nil
+      end
+
+      # @param image_id [String] committed Docker image ID
+      # @param docker_host [String] resolved Docker endpoint
+      # @return [Hash] image ID, threshold and finding counts on success
+      def scan_trivy(image_id, docker_host)
         summary = summarise(run_trivy(image_id, docker_host), image_id)
         vulnerabilities = summary[:blocking_vulnerabilities]
         secrets = summary[:secrets]
@@ -60,8 +101,6 @@ module Kitchen
 
         summary
       end
-
-      private
 
       # @return [Boolean] whether Docker requests TLS outside a named context
       def docker_tls?

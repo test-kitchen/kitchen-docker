@@ -62,6 +62,7 @@ module Kitchen
       default_config :publish_ready, false
       default_config :publish_repository, nil
       default_config :publish_scan, false
+      default_config :publish_scanners, ["trivy"]
       default_config :publish_scan_severity, "HIGH"
       default_config :publish_version, nil
       default_config :remove_images, false
