@@ -158,6 +158,11 @@ describe Kitchen::Driver::Docker, "publication" do
           next failures.fetch("trivy").call
         end
 
+        if argv[3] == "scout"
+          calls << argv
+          next failures.fetch("scout").call
+        end
+
         docker_prefix = prefix.dup
         docker_prefix += ["-H", docker_host] if docker_host && !argv.include?("context")
         expect(argv.shift(docker_prefix.size)).to eq docker_prefix
@@ -206,6 +211,7 @@ describe Kitchen::Driver::Docker, "publication" do
       { publish_repository: "registry.example.org/a:tag" }, { publish_repository: "registry.example.org/a;pwd" },
       { publish_version: "latest" }, { publish_version: "1.2" }, { publish_version: "1.2.3\npwd" },
       { publish_version: nil }, { publish_version: 1.2 }, { publish_scan: "true" },
+      { publish_scan: true, publish_scanners: [] }, { publish_scan: true, publish_scanners: ["other"] },
       { publish_scan: true, publish_scan_severity: "HIGH,LOW" }
     ].each do |change|
       it "rejects #{change.keys.first} set to #{change.values.first.inspect}" do
@@ -331,6 +337,39 @@ describe Kitchen::Driver::Docker, "publication" do
         expect(calls.index(["tag", image, tag])).to be > scan
       end
 
+      it "scans only the committed local image when Scout is selected alone" do
+        config.merge!(publish_scanners: ["scout"], publish_scan_severity: "UNKNOWN")
+        failures["scout"] = -> { result }
+        expect(driver.publish(state.freeze)).to eq reference
+        scan = calls.index { |argv| argv[3] == "scout" }
+        expect(calls[scan][0...-1]).to eq(["docker", "--host", docker_host, "scout", "cves", "--exit-code",
+          "--only-severity", "unspecified,low,medium,high,critical", "local://#{image}"])
+        expect(calls[scan].last[:environment]).to eq("DOCKER_HOST" => docker_host, "DOCKER_CONTEXT" => nil)
+        expect(scan).to eq(calls.index(["commit", container_id]) + 1)
+        expect(calls.map(&:first)).not_to include("trivy")
+      end
+
+      it "requires both scanners to pass when both are enabled" do
+        config.merge!(publish_scanners: %w{trivy scout})
+        failures["scout"] = -> { result }
+        findings << { "Secrets" => [{ "Match" => "sensitive" }] }
+        expect_unpublished(/Trivy blocked publication/)
+        expect(calls.none? { |argv| argv[3] == "scout" }).to be true
+        failures["trivy"] = -> { result(JSON.generate(JSON.parse(report).merge("Results" => []))) }
+        expect(driver.publish(state.freeze)).to eq reference
+        trivy = calls.rindex { |argv| argv.first == "trivy" }
+        expect(calls[trivy + 1][3]).to eq "scout"
+        expect(calls.index(["tag", image, tag])).to be > trivy + 1
+      end
+
+      it "blocks publication on Scout findings and scanner failures" do
+        config.merge!(publish_scanners: ["scout"])
+        failures["scout"] = -> { result("private inventory", status: 2) }
+        expect_unpublished("Docker Scout blocked publication (vulnerabilities at HIGH or higher)")
+        failures["scout"] = -> { result(status: 1, stderr: "private inventory") }
+        expect_unpublished("Docker Scout could not complete the image scan")
+      end
+
       it "applies the vulnerability threshold inclusively" do
         config.merge!(publish_scan_severity: "MEDIUM")
         findings << { "Vulnerabilities" => [{ "Severity" => "LOW" }, { "Severity" => "MEDIUM" }, { "Severity" => "HIGH" }] }
@@ -382,7 +421,7 @@ describe Kitchen::Driver::Docker, "publication" do
 
       it "fails closed when the Docker endpoint cannot be used by Trivy" do
         allow(self).to receive(:docker_host).and_return("ssh://someone@example.com")
-        expect_unpublished("Trivy requires a Docker Unix socket or a TCP endpoint without TLS")
+        expect_unpublished("Publication scanning requires a Docker Unix socket or a TCP endpoint without TLS")
         expect(calls.map(&:first)).to eq(["context"])
       end
     end
