@@ -97,3 +97,20 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - run: bundle exec kitchen test ${{ matrix.suite }}-${{ matrix.os }}
+
+  final:
+    if: ${{ always() }}
+    needs: [lint-unit, integration-windows, integration-linux, integration-capabilities]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require each CI stage to pass
+        env:
+          LINT_UNIT_RESULT: ${{ needs.lint-unit.result }}
+          INTEGRATION_WINDOWS_RESULT: ${{ needs.integration-windows.result }}
+          INTEGRATION_LINUX_RESULT: ${{ needs.integration-linux.result }}
+          INTEGRATION_CAPABILITIES_RESULT: ${{ needs.integration-capabilities.result }}
+        run: |
+          test "$LINT_UNIT_RESULT" = success &&
+          test "$INTEGRATION_WINDOWS_RESULT" = success &&
+          test "$INTEGRATION_LINUX_RESULT" = success &&
+          test "$INTEGRATION_CAPABILITIES_RESULT" = success
